@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Gravitas</title>
+  <style>
+    body {
+      margin: 0;
+      background: #050810;
+      color: white;
+      font-family: monospace;
+      overflow: hidden;
+    }
+
+    canvas {
+      display: block;
+    }
+
+    #metrics {
+      position: absolute;
+      top: 16px;
+      left: 16px;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="universe"></canvas>
+  <div id="metrics"></div>
+
+  <script>
+    const canvas = document.getElementById("universe");
+    const ctx = canvas.getContext("2d");
+    const metrics = document.getElementById("metrics");
+
+    let zoom = 3;
+    let running = true;
+    let trails = true;
+    let steps = 0;
+
+    function resize() {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+    }
+
+    window.addEventListener("resize", resize);
+    resize();
+
+    window.addEventListener("wheel", event => {
+      zoom *= event.deltaY > 0 ? 0.9 : 1.1;
+    });
+
+    window.addEventListener("keydown", event => {
+      if (event.code === "Space") running = !running;
+      if (event.code === "KeyT") trails = !trails;
+    });
+
+    async function frame() {
+      if (running) {
+        const start = performance.now();
+        const response = await fetch("/step");
+        const bodies = await response.json();
+
+        ctx.fillStyle = trails
+          ? "rgba(5, 8, 16, 0.05)"
+          : "#050810";
+
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        for (const [x, y, mass] of bodies) {
+          const px = canvas.width / 2 + x * zoom;
+          const py = canvas.height / 2 + y * zoom;
+          const radius = Math.min(6, Math.sqrt(mass));
+          
+          ctx.beginPath();
+          ctx.arc(px, py, radius, 0, Math.PI * 2);
+          ctx.fillStyle = mass > 100 ? "#ffd280" : "#c4d8ff";
+          ctx.fill();
+        }
+
+        steps += 10;
+
+        metrics.innerText = [
+          `GRAVITAS`,
+          `Bodies: ${bodies.length}`,
+          `Step: ${steps}`,
+          `Frame: ${(performance.now() - start).toFixed(1)} ms`,
+          `Zoom: ${zoom.toFixed(2)}`,
+          `Space: pause | T: trails | Scroll: zoom`
+        ].join("\n");
+      }
+
+      requestAnimationFrame(frame);
+    }
+
+    frame();
+  </script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+name: gravitas
+version: 0.1.0
+
+authors:
+  - your-name-here <your-email-here>
+
+targets:
+  gravitas:
+    main: src/gravitas.cr
+
+crystal: '>= 1.22.3'
+
+license: MIT
