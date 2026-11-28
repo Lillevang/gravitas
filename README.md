@@ -1,195 +1,54 @@
 # Gravitas
 
-A gravitational N-body simulator written in Crystal.
+A small N-body gravity simulator written in Crystal.
 
-Gravitas explores the emergence of complex gravitational systems from simple physical laws, while serving as a playground for computational performance, parallelism, spatial data structures, and algorithmic optimisation.
+I've followed Crystal for years without really building anything substantial in it. Gravitas is an excuse to change that, combine it with my interest in astronomy, and explore Crystal's approach to parallelism.
 
-The project starts with a straightforward Newtonian gravity implementation and evolves towards large-scale simulations through incremental, measurable improvements.
+The simulation is fairly simple. Bodies attract each other through Newtonian gravity, and a leapfrog integrator advances their positions and velocities. Watching the resulting systems evolve is surprisingly mesmerising.
 
-## Features
+## Running it
 
-- Two-dimensional N-body gravitational simulation.
-- Newtonian gravity with gravitational softening.
-- Leapfrog numerical integration.
-- Deterministic initial conditions.
-- Interactive browser-based visualisation.
-- Particle trails, zooming and simulation pausing.
-- Configurable initial scenarios.
-- Headless performance benchmarking.
-- Regression tests for fundamental physical behaviour.
-- No external runtime dependencies.
-
-## Getting started
-
-### Requirements
-
-- Crystal 1.22.3 or later.
-- A modern web browser.
-
-### Running the simulation
-
-Start the built-in HTTP server:
+You'll need Crystal 1.22.3 or later. There are no external dependencies.
 
 ```sh
 crystal run src/gravitas.cr --release -- serve
 ```
 
-Open http://127.0.0.1:8080 in your browser.
+Open http://127.0.0.1:8080.
 
-To simulate a rotating stellar disk:
+The default scenario is a randomly distributed cloud of bodies. For something a little more interesting, try the rotating stellar disk:
 
 ```sh
 crystal run src/gravitas.cr --release -- serve --galaxy
 ```
 
-### Controls
-
-| Input | Action |
-|---|---|
-| Space | Pause or resume simulation |
-| T | Toggle particle trails |
-| Mouse wheel | Zoom in or out |
-
-## Simulation scenarios
-
-### Random cloud
-
-A collection of randomly distributed bodies with varying masses and initial velocities. Gravitational interactions gradually produce clustering and complex trajectories.
-
-### Rotating galaxy
-
-A massive central body surrounded by particles with approximately circular initial orbital velocities. Interactions between the bodies introduce perturbations and gradually reshape the system.
-
-This scenario represents an idealised stellar disk rather than a scientifically accurate galaxy.
-
-## Physics
-
-Gravitas models gravitational interactions between bodies using Newtonian gravity.
-
-Each body has a position, velocity and mass. During each simulation timestep, gravitational accelerations are calculated from the positions and masses of the surrounding bodies.
-
-Gravitational softening prevents numerical singularities when bodies approach each other closely.
-
-The simulation uses a kick-drift-kick leapfrog integrator, providing better long-term numerical stability than simple Euler integration for gravitational systems.
-
-The simulation operates in two dimensions using normalised physical units.
-
-## Architecture
-
-The physics engine is independent of the visualisation layer, allowing simulations to run interactively or as standalone computational benchmarks.
-
-```text
-gravitas/
-├── src/
-│   ├── gravitas.cr       # Application entry point
-│   ├── body.cr           # Particle representation
-│   ├── physics.cr        # Gravitational force calculation
-│   ├── simulation.cr     # Numerical integration
-│   ├── scenarios.cr      # Initial conditions
-│   └── server.cr         # HTTP interface
-├── public/
-│   └── index.html        # Canvas-based visualisation
-├── spec/                 # Regression tests
-└── shard.yml
-```
-
-The simulation runs entirely in Crystal. The browser is responsible only for rendering the simulation state and handling user interaction.
+Use Space to pause, T to toggle trails and the mouse wheel to zoom.
 
 ## Performance
 
-A central goal of Gravitas is to explore the relationship between algorithmic complexity, parallel execution and practical hardware performance.
+The current implementation calculates the gravitational interaction between every pair of bodies. It's straightforward but scales quadratically, which makes it a good baseline for experimenting with parallelism and more efficient algorithms.
 
-Run the headless benchmark:
+Run the simulation without the browser to benchmark the physics engine:
 
 ```sh
 crystal run src/gravitas.cr --release
 ```
 
-### Initial benchmark
-
-The initial sequential implementation achieved the following results:
-
-| Metric | Result |
-|---|---:|
-| Bodies | 1,000 |
-| Timesteps | 100 |
-| Execution time | 239 ms |
-| Time per timestep | 2.39 ms |
-| Timesteps per second | 418 |
-
-These figures establish an early performance baseline and are hardware-dependent.
-
-The current direct force calculation has quadratic time complexity, O(n²). This makes it an excellent starting point for exploring parallelism and more efficient gravitational algorithms.
-
-## Development roadmap
-
-### Phase 1: Simulation foundation
-
-- [x] Body representation
-- [x] Direct gravitational force calculation
-- [x] Gravitational softening
-- [x] Leapfrog integration
-- [x] Headless benchmarking
-- [x] Browser visualisation
-- [x] Deterministic initial conditions
-- [x] Rotating galaxy scenario
-- [x] Physics regression tests
-
-### Phase 2: Parallel execution
-
-- [ ] Crystal parallel execution contexts
-- [ ] Parallel gravitational force calculation
-- [ ] Configurable worker count
-- [ ] Sequential versus parallel benchmarks
-- [ ] CPU scaling and utilisation analysis
-
-### Phase 3: Algorithmic optimisation
-
-- [ ] Quadtree spatial partitioning
-- [ ] Barnes-Hut gravitational approximation
-- [ ] Configurable approximation threshold
-- [ ] Accuracy and performance comparison
-- [ ] Parallel Barnes-Hut implementation
-
-### Phase 4: Large-scale simulation
-
-- [ ] 100,000-body simulation
-- [ ] Memory layout and cache locality optimisation
-- [ ] Binary simulation state streaming
-- [ ] WebGL rendering
-- [ ] Real-time performance metrics
-- [ ] Exploration of million-body simulations
-
-### Phase 5: Simulation playground
-
-- [ ] Binary star systems
-- [ ] Galaxy collisions
-- [ ] Three-body systems
-- [ ] Interactive scenario configuration
-- [ ] Energy and momentum diagnostics
-- [ ] Spatial partitioning visualisation
-
-## Testing
-
-Run the regression tests:
+Tests can be run with:
 
 ```sh
 crystal spec
 ```
 
-Physical correctness and reproducibility are important throughout the optimisation process. Improvements should be evaluated against consistent initial conditions and known physical behaviour.
+## Where this is going
 
-## Project philosophy
+I'm curious to see how far Crystal can take this on ordinary hardware.
 
-- Start simple.
-- Measure before optimising.
-- Prefer algorithmic improvements over brute computational force.
-- Preserve correctness throughout optimisation.
-- Introduce complexity only when it solves a demonstrated problem.
-- Make computational performance visible.
-- DO IT WITHOUT AI!
+The first step is parallelising the existing force calculation and measuring how it scales across CPU cores. After that, I'll explore spatial partitioning and the Barnes-Hut algorithm.
 
-Gravitas is an experimental project, not a scientific research simulator. Its purpose is to explore physics, algorithms and systems programming through a visually engaging computational problem.
+I'd like to get to the point where several hundred thousand bodies can interact in real time. There is probably quite a bit to learn between here and there.
+
+For now, it's a simple two-dimensional simulation using normalised units and gravitational softening. Scientific accuracy isn't the primary goal, but the underlying physics should be sound.
 
 ## License
 
