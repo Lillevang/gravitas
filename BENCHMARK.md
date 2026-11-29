@@ -316,7 +316,7 @@ All values are steps/s. Restoring `physics.cr` recovered most or all of the lost
 
 The original direct force calculation is retained. Sharing a few lines of code is not worth this observed performance cost.
 
-## 11. Current baseline (2026-11-29)
+## 11. Post-refactoring baseline (2026-11-29)
 
 Code review complete. Barnes-Hut, theta = 0.5, 16 chunks per worker, 100 timesteps, deterministic default random cloud. The most recently confirmed TuneD profile was `throughput-performance`.
 
@@ -343,13 +343,152 @@ The 24-worker configuration is 4.26x faster than sequential Barnes-Hut at 10,000
 | Parallel direct, smaller chunks | 30.30 | 7.27x |
 | Initial sequential Barnes-Hut | 56.65 | 13.59x |
 | Initial parallel Barnes-Hut | 158.91 | 38.11x |
-| Current parallel Barnes-Hut | 240.31 | 57.63x |
+| Post-refactoring parallel Barnes-Hut | 240.31 | 57.63x |
 
-The current result is 7.93x faster than the best historical parallel direct result. Barnes-Hut is an approximation, so this is a comparison of timestep throughput rather than identical numerical work. Hardware power settings were not held constant throughout the optimisation journey.
+The post-refactoring result is 7.93x faster than the best historical parallel direct result. Barnes-Hut is an approximation, so this is a comparison of timestep throughput rather than identical numerical work. Hardware power settings were not held constant throughout the optimisation journey.
 
 ### Correctness
 
 The last reported spec run after restoring the direct force kernel completed with 20 examples, 0 failures, 0 errors and 0 pending. The relative RMS force error reported by the 1,000-body test was 0.11482086344524478%. This is a separate test from the 10,000-body accuracy sweep above.
+
+## 12. Leaf capacity tuning
+
+The leaf capacity determines when subdivision stops and direct body interactions begin. Larger leaves reduce traversal overhead but increase the number of direct interactions.
+
+100,000 bodies, 24 workers, 16 chunks per worker, theta = 0.5, 100 steps.
+
+| Leaf capacity | Steps/s (initial sweep) |
+|---:|---:|
+| 1 | 9.23 |
+| 2 | 11.21 |
+| 4 | 13.17 |
+| 8 | 15.59 |
+| 16 | 16.88 |
+| 32 | 14.90 |
+| 64 | 12.63 |
+
+A follow-up sweep used three runs per configuration:
+
+| Capacity | Run 1 | Run 2 | Run 3 | Mean steps/s |
+|---:|---:|---:|---:|---:|
+| 8 | 15.57 | 15.31 | 15.27 | 15.38 |
+| 12 | 17.02 | 16.68 | 16.68 | 16.79 |
+| 16 | 16.86 | 16.67 | 16.82 | 16.78 |
+| 20 | 16.34 | 16.41 | 16.28 | 16.34 |
+| 24 | 15.83 | 16.03 | 16.01 | 15.96 |
+| 32 | 14.96 | 14.90 | 15.03 | 14.96 |
+
+### Accuracy
+
+The existing 1,000-body force accuracy test was repeated at different capacities.
+
+| Capacity | Relative RMS force error | Tests passing |
+|---:|---:|---:|
+| 4 | 0.114821% | 20/20 |
+| 8 | 0.099895% | 20/20 |
+| 16 | 0.067495% | 20/20 |
+| 32 | 0.050398% | 20/20 |
+
+Capacity 16 was selected as the default. It is effectively tied with 12 on measured throughput and reduces the measured force error by 41.2% relative to capacity 4. Accuracy at capacity 12 was not measured. The initial sweep showed a 28.2% throughput gain over capacity 4.
+
+## 13. Per-phase profiling
+
+Optional simulation profiling separates integration, tree construction and force traversal (including parallel execution). Initialisation is excluded. The Barnes-Hut engine itself still collects its two phase timings even when simulation profiling is disabled.
+
+100,000 bodies, leaf capacity 16, theta = 0.5, 16 chunks per worker. All phase timings are milliseconds per timestep.
+
+| Phase | 1 worker | 4 workers | 12 workers | 24 workers |
+|---|---:|---:|---:|---:|
+| Kick and drift | 0.136 | 0.184 | 0.216 | 0.258 |
+| Tree construction | 7.010 | 9.048 | 10.490 | 12.043 |
+| Force traversal | 324.832 | 101.796 | 59.351 | 46.899 |
+| Final kick | 0.132 | 0.211 | 0.398 | 0.496 |
+| Total | 332.111 | 111.240 | 70.456 | 59.697 |
+| Steps/s | 3.01 | 8.99 | 14.19 | 16.75 |
+
+At 24 workers, traversal accounts for 78.56% of the timestep and construction for 20.17%. Integration accounts for just 1.26%. Construction slows down as the number of workers increases, despite remaining sequential. Frequency changes, cache contention and GC are possible explanations, not established causes.
+
+### Linux perf
+
+Userspace-only cycle sampling works with the existing kernel security settings:
+
+```sh
+PROFILE=1 LEAF_CAPACITY=16 BODIES=100000 WORKERS=1 CHUNKS=16 \
+  ALGORITHM=barnes-hut THETA=0.5 STEPS=100 \
+  perf record -e cycles:u -F 999 -g ./bin/gravitas
+perf report --stdio --no-children --percent-limit 0.5
+```
+
+The reported profile attributes 97.46% of sampled cycles to `BarnesHut#traverse`, including inlined contribution, array access and leaf detection. The recorded run achieved 2.99 steps/s. The separately supplied report showed approximately 44,000 samples; the recording output reported 35,006 samples, so these should not be assumed to be the exact same capture.
+
+A separate `perf stat` run recorded the following userspace counters over 100 timesteps (including process initialisation):
+
+| Counter | Count |
+|---|---:|
+| Cycles | 183,501,565,993 |
+| Instructions | 265,972,956,798 |
+| Cache references | 22,452,480,172 |
+| Cache misses | 9,275,779,573 |
+| Branches | 31,823,893,329 |
+| Branch misses | 1,329,389,473 |
+
+IPC was 1.45; the generic cache miss/reference ratio was 41.31% and branch miss ratio 4.18%. Events were multiplexed at approximately 83% running time, and CPU affinity was not controlled. Generic cache events are hardware-dependent and the ratio is not a measure of all memory accesses. These observations motivated an experiment with memory layout, rather than establishing a specific hardware bottleneck.
+
+## 14. Flat quadtree
+
+A second implementation stores 64-byte node structs inline in a contiguous array. Immediate children occupy contiguous ranges and leaves reference ranges in a shared body-index array. Node and body sizes (64 and 40 bytes respectively) were verified using `sizeof`.
+
+Construction remains recursive and uses temporary quadrant buckets. Traversal remains recursive with the same opening criterion and force calculation. The original implementation remains available for comparison.
+
+Construction tests verified body coverage, mass, centre of mass and matching node/leaf counts. The flat traversal equivalence spec also passed against the original Barnes-Hut implementation.
+
+### Construction benchmark
+
+Default random cloud, capacity 16, ten alternating builds per implementation after warm-up.
+
+| Bodies | Original (ms) | Flat (ms) | Reported speedup | Nodes (both) | Leaves (both) |
+|---:|---:|---:|---:|---:|---:|
+| 1,000 | 0.122 | 0.059 | 2.09x | 189 | 142 |
+| 10,000 | 0.562 | 0.362 | 1.55x | 1,452 | 1,089 |
+| 100,000 | 6.108 | 5.473 | 1.12x | 20,983 | 15,730 |
+| 1,000,000 | 118.821 | 115.977 | 1.02x | 181,843 | 136,272 |
+
+Speedups are from the original benchmark output, computed before rounding timings. At one million bodies, the occupied node and index storage is approximately 14.9 MiB, excluding spare capacity and temporary allocations. These are construction-only measurements, not full simulation throughput.
+
+### Full simulation comparison
+
+Both implementations were built into the same binary and benchmarked with 100,000 bodies, capacity 16, theta = 0.5, 16 chunks per worker and 100 steps.
+
+| Workers | Original elapsed (s) | Flat elapsed (s) | Original steps/s | Flat steps/s | Throughput gain |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 31.176 | 25.423 | 3.21 | 3.93 | 22.4% |
+| 12 | 6.893 | 5.181 | 14.51 | 19.30 | 33.0% |
+| 24 | 6.060 | 4.536 | 16.50 | 22.05 | 33.6% |
+
+Phase timings in milliseconds per timestep:
+
+| Workers | Original build | Flat build | Original traversal | Flat traversal | Original total | Flat total |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 7.053 | 6.469 | 304.428 | 247.460 | 311.757 | 254.231 |
+| 12 | 9.574 | 9.387 | 58.765 | 41.339 | 68.933 | 51.808 |
+| 24 | 12.787 | 11.425 | 47.023 | 32.682 | 60.595 | 45.357 |
+
+At 24 workers, traversal time fell by 30.5%, construction by 10.7% and total timestep time by 25.1%. Integration increased from 0.783 to 1.248 ms despite unchanged integration logic. The cause is unknown and the absolute cost remains small. Improved memory locality is a plausible explanation for the traversal improvement; comparative hardware counters have not yet been collected.
+
+## 15. Current checkpoint (2026-11-29)
+
+| Implementation (100,000 bodies, 24 workers) | Steps/s |
+|---|---:|
+| Initial parallel Barnes-Hut | 10.69 |
+| Post-refactoring Barnes-Hut, capacity 4 | 12.83 |
+| Tuned capacity 16, mean of three runs | 16.78 |
+| Flat Barnes-Hut, capacity 16 | 22.05 |
+
+Historical throughput has more than doubled since the initial parallel Barnes-Hut implementation. This is not a controlled comparison across all revisions. The latest same-binary comparison shows a 33.6% gain over the original tree.
+
+The flat implementation currently takes 45.357 ms per timestep. The target is 33.333 ms (30 steps/s), requiring another 1.36x throughput improvement, or about 12.02 ms less per timestep. Construction accounts for 25.19% and traversal for 72.06% of current execution time.
+
+The latest construction and traversal equivalence tests passed; an exact updated total spec count was not reported. No full million-body simulation benchmark has been run yet.
 
 ## Reproducing the benchmarks
 
@@ -370,12 +509,12 @@ for workers in 1 2 4 6 8 12 24; do
 done
 ```
 
-Current Barnes-Hut baseline:
+Historical Barnes-Hut baseline (capacity 4):
 
 ```sh
 for bodies in 10000 100000; do
   for workers in 1 12 24; do
-    BODIES=$bodies WORKERS=$workers CHUNKS=16 \
+    LEAF_CAPACITY=4 BODIES=$bodies WORKERS=$workers CHUNKS=16 \
       ALGORITHM=barnes-hut THETA=0.5 STEPS=100 \
       ./bin/gravitas
   done
@@ -386,15 +525,44 @@ Add `--galaxy` to use the galaxy scenario instead of the default random cloud. S
 
 Keep the machine's power profile consistent when comparing results. Repeat measurements where possible, and compare the same scenario, body count, theta, step count and worker/chunk configuration. Unless otherwise stated, results above are individual runs, not averages.
 
+Flat versus original, current checkpoint:
+
+```sh
+for workers in 1 12 24; do
+  for algorithm in barnes-hut barnes-hut-flat; do
+    PROFILE=1 LEAF_CAPACITY=16 BODIES=100000 \
+      WORKERS=$workers CHUNKS=16 ALGORITHM=$algorithm \
+      THETA=0.5 STEPS=100 ./bin/gravitas
+  done
+done
+```
+
+Construction-only comparison:
+
+```sh
+LEAF_CAPACITY=16 crystal run benchmarks/flat_quadtree.cr --release
+```
+
 ## Next experiments
 
-The next target is 30 timesteps per second at 100,000 bodies with theta = 0.5. The current 12.83 steps/s corresponds to approximately 78 ms per timestep. Reaching the target requires roughly a 2.34x improvement, before accounting for browser rendering or network overhead.
+The next target remains 30 timesteps per second at 100,000 bodies with theta = 0.5, excluding browser and network overhead.
 
-1. Vary leaf capacity to find a better balance between direct leaf interactions and tree traversal. Recheck force accuracy for each configuration.
-2. Measure tree construction, traversal and integration separately.
-3. Investigate quadtree allocation and memory layout if profiling identifies them as bottlenecks.
-4. Examine the force kernel and generated machine code.
+1. Partition a shared body-index array in place during flat tree construction, eliminating temporary quadrant arrays.
+2. Re-run construction and full simulation benchmarks and verify numerical equivalence.
+3. Investigate iterative traversal, node struct copying and bounds-check costs independently.
+4. Repeat comparative hardware profiling with controlled CPU affinity and fewer simultaneous events.
 5. Evaluate body memory layout if memory traffic warrants it.
 6. Benchmark full timesteps at one million bodies.
+
+### Deferred compiler investigation
+
+The force-kernel refactoring regression in section 10 remains unexplained. Restoring `physics.cr` recovered performance even after the private Barnes-Hut kernel had already been restored. Compiler code generation is a hypothesis, not a confirmed root cause.
+
+- Build good and bad binaries differing only in `physics.cr`.
+- Alternate runs pinned to the same CPU, with consistent power settings.
+- Compare instructions, cycles, cache and branch events using `perf stat`.
+- Verify that traversal and force interaction counts match.
+- Use `perf record` and `perf annotate` to locate differences, then compare LLVM IR and disassembly of the hot functions.
+- If reproducible, isolate a minimal Crystal/LLVM reproducer and test optimisation levels.
 
 The default random cloud grows denser as body count increases, and the galaxy scenario uses a fixed central mass while the surrounding mass increases. Larger scenarios are therefore different physical systems as well as larger computational workloads. Keep this in mind when interpreting scaling and accuracy results.
