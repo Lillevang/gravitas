@@ -4,19 +4,29 @@ module Gravitas
     getter steps : Int64 = 0
 
     @accelerations : Array(Tuple(Float64, Float64))
+    @parallel : Physics::Parallel?
 
-    def initialize(@bodies, @dt : Float64 = 0.01)
-      @accelerations = Physics.accelerations(@bodies)
+    def initialize(@bodies : Array(Body), @dt : Float64 = 0.01, workers : Int32 = 1)
+      @parallel = workers > 1 ? Physics::Parallel.new(workers, ENV.fetch("CHUNKS", "8").to_i) : nil
+      @accelerations = calculate_accelerations
     end
 
     def step
       kick(@dt / 2)
       drift(@dt)
 
-      @accelerations  = Physics.accelerations(@bodies)
+      @accelerations  = calculate_accelerations
 
       kick(@dt / 2)
       @steps += 1
+    end
+
+    private def calculate_accelerations
+      if parallel = @parallel
+        parallel.accelerations(@bodies)
+      else
+        Physics.accelerations(@bodies)
+      end
     end
 
     private def kick(dt : Float64)

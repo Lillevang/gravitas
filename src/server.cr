@@ -3,6 +3,9 @@ require "json"
 
 module Gravitas
   class Server
+
+    @mutex = Mutex.new
+
     def initialize(@simulation : Simulation)
     end
 
@@ -13,13 +16,17 @@ module Gravitas
           context.response.content_type = "text/html"
           context.response.print File.read("public/index.html")
         when "/step"
-          10.times { @simulation.step }
-          context.response.content_type = "application/json"
-          context.response.print(
+          snapshot = @mutex.synchronize do
+            ENV.fetch("STEPS_PER_FRAME", "1").to_i.times do
+              @simulation.step
+            end
+
             @simulation.bodies.map do |body|
               [body.x, body.y, body.mass]
             end.to_json
-          )
+          end
+          context.response.content_type = "application/json"
+          context.response.print(snapshot)
         else
           context.response.status_code = 404
         end

@@ -2,6 +2,7 @@ require "spec"
 require "../src/body"
 require "../src/physics"
 require "../src/simulation"
+require "../src/parallel_physics"
 
 describe Gravitas::Simulation do
   it "updates positions according to velocity" do

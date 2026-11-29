@@ -1,14 +1,21 @@
-require "./body.cr"
-require "./physics.cr"
+require "./body"
+require "./physics"
 require "./simulation"
 require "./server"
-require "./scenarios.cr"
+require "./scenarios"
+require "./parallel_physics"
 
 module Gravitas
   VERSION = "0.1.0"
 end
-bodies = ARGV.includes?("--galaxy") ? Gravitas::Scenarios.galaxy(1000) : Gravitas::Scenarios.random_cloud(1000)
-simulation = Gravitas::Simulation.new(bodies)
+
+count = ENV.fetch("BODIES", "1000").to_i
+workers = ENV.fetch("WORKERS", "1").to_i
+
+bodies = ARGV.includes?("--galaxy") ? Gravitas::Scenarios.galaxy(count) : Gravitas::Scenarios.random_cloud(count)
+
+simulation = Gravitas::Simulation.new(bodies, workers: workers)
+puts "Workers: #{workers}"
 
 if ARGV.includes?("serve")
   Gravitas::Server.new(simulation).run
