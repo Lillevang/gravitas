@@ -11,11 +11,18 @@ end
 
 count = ENV.fetch("BODIES", "1000").to_i
 workers = ENV.fetch("WORKERS", "1").to_i
-
+algorithm = ENV.fetch("ALGORITHM", "direct")
+theta = ENV.fetch("THETA", "0.5").to_f64
 bodies = ARGV.includes?("--galaxy") ? Gravitas::Scenarios.galaxy(count) : Gravitas::Scenarios.random_cloud(count)
 
-simulation = Gravitas::Simulation.new(bodies, workers: workers)
+simulation = Gravitas::Simulation.new(bodies, workers: workers, algorithm: algorithm, theta: theta)
+
+puts "Algorithm: #{algorithm}"
 puts "Workers: #{workers}"
+
+if algorithm == "barnes-hut"
+  puts "Theta: #{theta}"
+end
 
 if ARGV.includes?("serve")
   Gravitas::Server.new(simulation).run

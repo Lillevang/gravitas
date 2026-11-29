@@ -1,13 +1,29 @@
+require "./barnes_hut"
+
 module Gravitas
   class Simulation
     getter bodies : Array(Body)
     getter steps : Int64 = 0
 
+    @barnes_hut : Physics::BarnesHut?
     @accelerations : Array(Tuple(Float64, Float64))
     @parallel : Physics::Parallel?
 
-    def initialize(@bodies : Array(Body), @dt : Float64 = 0.01, workers : Int32 = 1)
-      @parallel = workers > 1 ? Physics::Parallel.new(workers, ENV.fetch("CHUNKS", "8").to_i) : nil
+    def initialize(@bodies : Array(Body), @dt : Float64 = 0.01, workers : Int32 = 1, algorithm : String = "direct", theta : Float64 = 0.5)
+      @parallel = nil
+      @barnes_hut = nil
+
+      case algorithm
+      when "direct"
+        if workers > 1
+          @parallel = Physics::Parallel.new(workers, ENV.fetch("CHUNKS", "8").to_i)
+        end
+      when "barnes-hut"
+        @barnes_hut = Physics::BarnesHut.new(theta, workers, ENV.fetch("CHUNKS", "8").to_i)
+      else
+        raise ArgumentError.new("Unknown algorithm: #{algorithm}")
+      end
+
       @accelerations = calculate_accelerations
     end
 
@@ -22,7 +38,9 @@ module Gravitas
     end
 
     private def calculate_accelerations
-      if parallel = @parallel
+      if barnes_hut = @barnes_hut
+        barnes_hut.accelerations(@bodies)
+      elsif parallel = @parallel
         parallel.accelerations(@bodies)
       else
         Physics.accelerations(@bodies)
