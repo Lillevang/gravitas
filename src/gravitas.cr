@@ -15,7 +15,7 @@ algorithm = ENV.fetch("ALGORITHM", "direct")
 theta = ENV.fetch("THETA", "0.5").to_f64
 bodies = ARGV.includes?("--galaxy") ? Gravitas::Scenarios.galaxy(count) : Gravitas::Scenarios.random_cloud(count)
 
-simulation = Gravitas::Simulation.new(bodies, workers: workers, algorithm: algorithm, theta: theta)
+simulation = Gravitas::Simulation.new(bodies, workers: workers, algorithm: algorithm, theta: theta, chunks_per_worker: ENV.fetch("CHUNKS", "8").to_i)
 
 puts "Algorithm: #{algorithm}"
 puts "Workers: #{workers}"
