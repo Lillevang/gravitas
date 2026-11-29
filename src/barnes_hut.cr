@@ -6,12 +6,15 @@ module Gravitas
     class BarnesHut
       getter theta : Float64
 
+      getter build_time : Time::Span = Time::Span.zero
+      getter traversal_time : Time::Span = Time::Span.zero
+
       @parallel : Parallel?
 
       def initialize(
         @theta : Float64 = 0.5,
         workers : Int32 = 1,
-        chunks_per_worker : Int32 = 8
+        chunks_per_worker : Int32 = 8,
       )
         raise ArgumentError.new("Invalid theta") unless @theta.finite? && @theta >= 0.0
         raise ArgumentError.new("Invalid worker count") if workers < 1
@@ -19,31 +22,31 @@ module Gravitas
 
         @theta_squared = @theta * @theta
 
-        @parallel = workers > 1 ?
-          Parallel.new(workers, chunks_per_worker) : nil
+        @parallel = workers > 1 ? Parallel.new(workers, chunks_per_worker) : nil
       end
 
       def accelerations(bodies : Array(Body)) : Array(Acceleration)
         return [] of Acceleration if bodies.empty?
 
+        started = Time.instant
         tree = Quadtree.build(bodies)
+        built = Time.instant
+        results = if parallel = @parallel
+                    parallel.calculate(bodies.size) do |i|
+                      acceleration(tree, bodies, i)
+                    end
+                  else
+                    Array(Acceleration).new(bodies.size) do |i|
+                      acceleration(tree, bodies, i)
+                    end
+                  end
 
-        if parallel = @parallel
-          parallel.calculate(bodies.size) do |i|
-            acceleration(tree, bodies, i)
-          end
-        else
-          Array(Acceleration).new(bodies.size) do |i|
-            acceleration(tree, bodies, i)
-          end
-        end
+        @build_time += built - started
+        @traversal_time += Time.instant - built
+        results
       end
 
-      def acceleration(
-        node : Quadtree,
-        bodies : Array(Body),
-        index : Int32
-      ) : Acceleration
+      def acceleration(node : Quadtree, bodies : Array(Body), index : Int32) : Acceleration
         traverse(node, bodies, bodies[index], index)
       end
 
@@ -53,12 +56,12 @@ module Gravitas
         {dx * factor, dy * factor}
       end
 
-      private def traverse(
-        node : Quadtree,
-        bodies : Array(Body),
-        body : Body,
-        index : Int32
-      ) : Acceleration
+      def reset_profile
+        @build_time = Time::Span.zero
+        @traversal_time = Time::Span.zero
+      end
+
+      private def traverse(node : Quadtree, bodies : Array(Body), body : Body, index : Int32) : Acceleration
         ax = 0.0
         ay = 0.0
 

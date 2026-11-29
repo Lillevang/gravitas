@@ -3,7 +3,6 @@ require "json"
 
 module Gravitas
   class Server
-
     @mutex = Mutex.new
 
     def initialize(@simulation : Simulation)

@@ -18,7 +18,7 @@ module Gravitas
       count : Int32,
       seed : Int32 = 42,
       central_mass : Float64 = 5000.0,
-      radius : Float64 = 100.0
+      radius : Float64 = 100.0,
     )
       rng = Random.new(seed)
 

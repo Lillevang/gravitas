@@ -1,13 +1,13 @@
 module Gravitas
   module Physics
-    G = 1.0
+    G         = 1.0
     SOFTENING = 0.1
 
     alias Acceleration = Tuple(Float64, Float64)
 
     def self.acceleration(
       bodies : Array(Body),
-      i : Int32
+      i : Int32,
     ) : Acceleration
       body = bodies[i]
 

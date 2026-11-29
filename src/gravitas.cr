@@ -15,19 +15,19 @@ algorithm = ENV.fetch("ALGORITHM", "direct")
 theta = ENV.fetch("THETA", "0.5").to_f64
 chunks = ENV.fetch("CHUNKS", "8").to_i
 steps = ENV.fetch("STEPS", "100").to_i
-
+profile = ENV.fetch("PROFILE", "0") == "1"
 bodies = ARGV.includes?("--galaxy") ? Gravitas::Scenarios.galaxy(count) : Gravitas::Scenarios.random_cloud(count)
 
 raise ArgumentError.new("Invalid body count") if count < 1
 raise ArgumentError.new("Invalid step count") if steps < 1
 
-simulation = Gravitas::Simulation.new(bodies, workers: workers, algorithm: algorithm, theta: theta, chunks_per_worker: chunks)
+simulation = Gravitas::Simulation.new(bodies, workers: workers, algorithm: algorithm, theta: theta, chunks_per_worker: chunks, profile: profile)
 
 puts "Algorithm: #{algorithm}"
 puts "Workers: #{workers}"
 puts "Chunks per worker: #{chunks}"
 
-if algorithm == "barnes-hut"
+if algorithm.starts_with?("barnes-hut")
   puts "Theta: #{theta}"
 end
 
@@ -42,4 +42,5 @@ else
   puts "Steps: #{simulation.steps}"
   puts "Elapsed: #{elapsed.total_seconds.round(3)}s"
   puts "Steps/s: #{(100 / elapsed.total_seconds).round(2)}"
+  simulation.print_profile if profile
 end

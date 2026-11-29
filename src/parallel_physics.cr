@@ -5,7 +5,7 @@ module Gravitas
 
       def initialize(
         @workers : Int32,
-        @chunks_per_worker : Int32 = 8
+        @chunks_per_worker : Int32 = 8,
       )
         raise ArgumentError.new("Invalid worker count") if @workers < 1
         raise ArgumentError.new("Invalid chunk count") if @chunks_per_worker < 1

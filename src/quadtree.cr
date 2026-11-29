@@ -1,8 +1,8 @@
 module Gravitas
   class Quadtree
-    LEAF_CAPACITY = 4
-    MAX_DEPTH = 32
-    MIN_SIZE = 1e-9
+    LEAF_CAPACITY = ENV.fetch("LEAF_CAPACITY", "16").to_i
+    MAX_DEPTH     =   32
+    MIN_SIZE      = 1e-9
 
     getter x : Float64
     getter y : Float64
@@ -25,7 +25,7 @@ module Gravitas
       @size : Float64,
       bodies : Array(Body),
       indices : Array(Int32),
-      depth : Int32 = 0
+      depth : Int32 = 0,
     )
       @max_x = @x + @size
       @max_y = @y + @size
