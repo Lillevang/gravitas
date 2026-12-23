@@ -490,6 +490,162 @@ The flat implementation currently takes 45.357 ms per timestep. The target is 33
 
 The latest construction and traversal equivalence tests passed; an exact updated total spec count was not reported. No full million-body simulation benchmark has been run yet.
 
+## 16. Tree-order traversal (2026-12-23)
+
+Bodies were traversed in index order, which says nothing about where a body is. Building the tree already sorts the body indices by quadrant, so visiting bodies in that order makes each traversal follow nearly the same path as the one before it, and the nodes it needs are still in cache.
+
+Same binary source apart from the visiting order, 100,000 bodies, capacity 16, theta = 0.5, 16 chunks per worker, 100 steps. The two binaries alternated; figures are means of three runs, except one worker, which is a single run.
+
+| Workers | Index order steps/s | Tree order steps/s | Gain | Index order traversal (ms) | Tree order traversal (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 3.64 | 5.13 | 41% | 267.5 | 187.9 |
+| 12 | 18.66 | 26.43 | 42% | 43.3 | 28.1 |
+| 24 | 21.51 | 26.90 | 25% | 33.8 | 24.9 |
+
+A first attempt at this comparison ran with the battery near 20% and gave 13.7 steps/s for the committed code at 24 workers, against 22.05 in section 14. The governor reported `performance` throughout. With the battery at 30% and charging, the committed code was back at 21.5. The relative gain was the same in both runs, but absolute figures from a low battery are not comparable with anything else in this document.
+
+## 17. Packed particles and parallel construction
+
+Construction filled four temporary arrays of indices at every node. It now copies each body once into a 32-byte record of position, mass and body index, and partitions that array in place, using one scratch array of the same size. The partition is stable, so leaves sum their bodies in the same order as before. The buffers are kept between timesteps.
+
+Each leaf therefore owns a contiguous range of records, and traversal reads those directly. The body array and the index array are no longer touched during traversal.
+
+With several workers, the top of the tree is split on the calling thread until the subtrees are small enough, and the subtrees are built on the workers, each into its own node array. The arrays are then appended to the shared one and the child indices shifted.
+
+At one worker, construction fell from 6.8 to 2.5 ms and traversal from 188.0 to 157.9 ms per step.
+
+### Subtree size
+
+Handing out many small subtrees was slower than building on one thread. 100,000 bodies, two runs each:
+
+| Subtrees per worker | Build at 12 workers (ms) | Build at 24 workers (ms) |
+|---|---:|---:|
+| 8 | 3.2 to 3.4 | 8.3 to 8.8 |
+| Single-threaded build | 3.7 to 3.8 | 4.7 |
+| 1 | 2.3 to 2.4 | 3.2 |
+
+Smaller subtrees need more levels split on the calling thread, and every subtree costs a Crystal `Fiber`. One subtree per worker is the setting used from here on.
+
+With that setting the step took 27.5 ms at 24 workers and 28.1 ms at 12, about 36 steps/s, which passed the 30 steps/s target. From this point 12 and 24 workers perform the same.
+
+## 18. Iterative traversal
+
+The recursive traversal returned a pair of floats from every call. Replacing it with a loop over an explicit stack of node indices, with one running sum, gave the following. Means of three runs, one run at one worker.
+
+| Workers | Recursive steps/s | Iterative steps/s | Recursive traversal (ms) | Iterative traversal (ms) |
+|---:|---:|---:|---:|---:|
+| 1 | 6.77 | 7.46 | 145.0 | 131.3 |
+| 12 | 39.70 | 47.15 | 22.5 | 18.7 |
+| 24 | 41.86 | 45.86 | 20.7 | 18.7 |
+
+The single sum adds contributions in a different order than the recursive version, so results differ in the last bits.
+
+## 19. Opening test on leaves
+
+Up to here a leaf was always summed body by body, however far away it was. With contiguous leaves this made a small capacity much faster: at 24 workers capacity 4 gave 63.6 steps/s against 44.3 for capacity 16. On the original tree, 20,000 bodies and theta = 0.5, capacity 4 raises the RMS force error from 0.309% to 0.353%.
+
+Applying the opening criterion to leaves as well gets the same saving without shrinking the leaves. A distant leaf is treated as one body at its centre of mass, like any other node. 12 workers, single runs:
+
+| Capacity | Leaves always summed (steps/s) | Opening test on leaves (steps/s) |
+|---:|---:|---:|
+| 2 | 57.16 | 50.74 |
+| 4 | 53.61 | 52.87 |
+| 8 | 51.14 | 54.88 |
+| 16 | 39.10 | 58.30 |
+| 32 | 24.53 | 51.43 |
+
+Capacity 16 remains the default.
+
+### Accuracy
+
+The flat implementation now approximates more than the original tree does at the same theta. RMS force error against direct summation, 20,000 bodies, capacity 16:
+
+| Theta | Random cloud | Galaxy |
+|---:|---:|---:|
+| 0.0 | 0.0000% | 0.0000% |
+| 0.2 | 0.0442% | 0.0440% |
+| 0.3 | 0.1104% | 0.1139% |
+| 0.5 | 0.3518% | 0.3917% |
+| 0.7 | 0.8360% | 1.1106% |
+| 1.0 | 2.1375% | 3.7088% |
+
+Before the change the error at theta = 0.5 was 0.3090% for the random cloud and 0.3516% for the galaxy. The equivalence spec against the original implementation now runs at theta = 0, where neither approximates, and a second spec bounds the error at theta = 0.5.
+
+## 20. Leaf loop
+
+Two changes to the loop that sums a leaf's bodies.
+
+The loop skipped the body the force is calculated for. That body has distance zero, and softening keeps the factor finite, so its contribution is exactly zero and the test can go. This was worth about 2%, which is inside the run-to-run spread.
+
+The leaf's coordinates and masses are also written to three separate arrays as each leaf is created, and the loop handles four bodies at a time with four separate sums. LLVM turns that into vector instructions, two lanes wide for the default x86-64 target and four with `--mcpu native`.
+
+| Workers | Scalar loop steps/s | Four lanes steps/s | Four lanes, `--mcpu native` steps/s |
+|---:|---:|---:|---:|
+| 1 | 12.10 | 13.24 | 14.20 |
+| 12 | 70.91 | 72.88 | 79.08 |
+
+Means of two runs at one worker and three at 12. `--mcpu native` on the scalar loop alone gave 12.38 steps/s at one worker. The resulting binary only runs on CPUs with the same instruction sets.
+
+Capacity 16 is still a good choice with the vector loop. At one worker with the native build, capacities 8, 12, 16, 24 and 32 gave 13.26, 13.92, 14.13, 14.29 and 14.08 steps/s.
+
+## 21. One-pass top split
+
+With traversal down to about 11 ms, the 1.9 ms of construction at 12 workers was mostly single-threaded. Per-step phase timings from a temporarily instrumented build:
+
+| Phase | 12 workers (ms) | 24 workers (ms) |
+|---|---:|---:|
+| Bounding box and copying bodies | 0.43 | 0.47 |
+| Splitting the top levels | 0.83 | 1.20 |
+| Building subtrees on the workers | 0.57 | 0.44 |
+| Appending subtrees | 0.15 | 0.20 |
+
+Splitting the top levels partitioned all bodies once per level. The replacement sorts the bodies straight into the 64 cells of a grid three levels deep, with one counting pass and one scatter pass, and creates the top nodes from the cell counts.
+
+My first version found each body's cell by descending three levels, as the partition does. It made construction slower: 3.5 ms at 12 workers in the default build. The key pass alone took 1.98 ms per step in the default build and 0.29 ms with `--mcpu native`, and writing the descent without branches did not change that. I have not found out why.
+
+The version that stayed precomputes where the eight columns and rows start, using the same additions that give the child nodes their coordinates, and counts how many starts lie at or below the body. That is the same binary search without branches, and it runs at the same speed in both builds.
+
+| Workers | Build before (ms) | Build after (ms) | Steps/s before | Steps/s after |
+|---:|---:|---:|---:|---:|
+| 12 | 1.91 | 1.79 | 73.4 | 75.0 |
+| 24 | 2.59 | 2.03 | 73.3 | 75.8 |
+
+Means of two runs. The gain is small because the two passes over the bodies and the bounding box still run on one thread.
+
+## 22. Current checkpoint (2026-12-23)
+
+The committed code from section 15 against the current code, built with and without `--mcpu native`. 100,000 bodies, random cloud, capacity 16, theta = 0.5, 16 chunks per worker, 100 steps, the three binaries alternating. Means of three runs, single runs at one worker.
+
+| Workers | Section 15 steps/s | Current steps/s | Current, native steps/s |
+|---:|---:|---:|---:|
+| 1 | 3.74 | 13.28 | 13.98 |
+| 12 | 19.16 | 74.85 | 78.20 |
+| 24 | 21.73 | 76.24 | 79.66 |
+
+Phase timings in milliseconds per timestep, default build:
+
+| Workers | Build, section 15 | Build, current | Traversal, section 15 | Traversal, current | Total, section 15 | Total, current |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 6.80 | 2.66 | 260.57 | 72.28 | 267.71 | 75.30 |
+| 12 | 9.54 | 1.79 | 41.60 | 11.17 | 52.20 | 13.37 |
+| 24 | 11.52 | 2.01 | 33.17 | 10.50 | 46.01 | 13.12 |
+
+Other workloads at 12 workers:
+
+| Workload | Section 15 steps/s | Current steps/s | Current, native steps/s |
+|---|---:|---:|---:|
+| Galaxy, 100,000 bodies | 18.60 | 71.34 | 74.57 |
+| Random cloud, 10,000 bodies | 252.2 | 627.1 | 649.9 |
+| Random cloud, 1,000,000 bodies | 0.72 | 5.42 | 5.57 |
+
+The galaxy and 10,000-body figures are means of two runs and the million-body figures are single runs.
+
+At 24 workers the step takes 13.1 ms, against the 33.3 ms target, and throughput is 3.5 times that of section 15. Part of that comes from the opening test on leaves, which also raised the RMS force error from 0.31% to 0.35%. Traversal accounts for 80% of the step and construction for 15%.
+
+Scaling from 1 to 12 workers is 5.6 times, and going from 12 to 24 adds nothing measurable. I have not investigated whether the 12 threads land on 12 different cores.
+
+All 28 specs pass, including new ones for the parallel build, for rebuilding a tree in place and for identical accelerations at 1, 2 and 24 workers.
+
 ## Reproducing the benchmarks
 
 ```sh
@@ -543,16 +699,41 @@ Construction-only comparison:
 LEAF_CAPACITY=16 crystal run benchmarks/flat_quadtree.cr --release
 ```
 
+Current checkpoint (section 22). Build the section 15 binary from commit `f7a4d85` and alternate it with the current one:
+
+```sh
+crystal build src/gravitas.cr --release -o bin/gravitas
+crystal build src/gravitas.cr --release --mcpu native -o bin/gravitas-native
+
+for workers in 1 12 24; do
+  for binary in gravitas gravitas-native; do
+    PROFILE=1 LEAF_CAPACITY=16 BODIES=100000 \
+      WORKERS=$workers CHUNKS=16 ALGORITHM=barnes-hut-flat \
+      THETA=0.5 STEPS=100 ./bin/$binary
+  done
+done
+```
+
+Force error of the flat implementation against direct summation:
+
+```sh
+BODIES=20000 crystal run benchmarks/flat_barnes_hut.cr --release
+BODIES=20000 crystal run benchmarks/flat_barnes_hut.cr --release -- --galaxy
+```
+
+Run on mains power with a charged battery. Section 16 describes a run at about 20% battery that was 37% slower with the governor still reporting `performance`.
+
 ## Next experiments
 
-The next target remains 30 timesteps per second at 100,000 bodies with theta = 0.5, excluding browser and network overhead.
+The 30 timesteps per second target at 100,000 bodies and theta = 0.5 is met with a wide margin (section 22). Traversal is 80% of the step, so most of what is left is there.
 
-1. Partition a shared body-index array in place during flat tree construction, eliminating temporary quadrant arrays.
-2. Re-run construction and full simulation benchmarks and verify numerical equivalence.
-3. Investigate iterative traversal, node struct copying and bounds-check costs independently.
-4. Repeat comparative hardware profiling with controlled CPU affinity and fewer simultaneous events.
-5. Evaluate body memory layout if memory traffic warrants it.
-6. Benchmark full timesteps at one million bodies.
+1. Find out why 24 workers are no faster than 12, and whether 12 workers end up on 12 separate cores. Pin threads and compare.
+2. Collect hardware counters for the section 15 binary and the current one, with controlled CPU affinity, to confirm that the gains are cache misses and see what remains.
+3. Run the bounding box, counting and scatter passes of construction on the workers. They are about 1 ms of the 2 ms construction takes.
+4. Vectorise the node interactions, which are still scalar. One way is to collect the accepted nodes of a traversal into a list and sum the list four at a time.
+5. Traverse once per leaf instead of once per body, sharing the list of accepted nodes between the bodies of the leaf.
+6. Find out why descending three levels per body was seven times slower in the default build than with `--mcpu native` (section 21).
+7. Stop allocating the result array every step.
 
 ### Deferred compiler investigation
 
