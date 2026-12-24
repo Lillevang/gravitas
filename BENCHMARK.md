@@ -671,7 +671,50 @@ The new one sets each body's speed from the central mass plus the disc mass insi
 
 A disc as heavy as the central mass also held together but its arms had mostly dissolved by step 3,000, and at twice the central mass bodies were thrown out past 9,000.
 
-Galaxy figures before this section, including those in section 22, are for the old scenario. The new one runs at 63 to 68 steps/s at 12 workers with the native build, against 74.6 for the old.
+Galaxy figures before this section, including those in section 22, are for the old scenario, which is kept as `--collapse`. The new one runs at 63 to 68 steps/s at 12 workers with the native build, against 74.6 for the old.
+
+## 24. One tree walk per leaf (2026-12-24)
+
+Bodies in the same leaf accept nearly the same nodes, so the tree is now walked once per leaf. The walk builds a list of everything that acts on the leaf: distant nodes as one point mass each, and the bodies of nearby leaves one by one. Each body in the leaf then sums that list.
+
+The opening test has to hold for every body in the leaf. It measures the distance to a node from the nearest point of the rectangle around the leaf's bodies, and always opens a node that touches the rectangle. That is stricter than the per-body test, so each body sums more entries than before and the force error drops. For the random cloud at 100,000 bodies the average list has 282 entries.
+
+### Getting the sum vectorised
+
+The first version was slower than what it replaced: 10.9 steps/s at one worker against 13.9, and `--mcpu native` made no difference. The disassembly showed only scalar square roots. The loop with four lanes and four running sums from section 20, moved into its own function over the list, was no longer turned into vector instructions. Wrapping index arithmetic did not change that.
+
+Splitting the work into two loops did. The first calculates every contribution and stores it, with no running sum, so its iterations are independent and the compiler vectorises it: two lanes in the default build, eight with `--mcpu native` on this CPU, which has AVX-512. The second loop adds the stored contributions with four running sums.
+
+Per-step timings from an instrumented build of the first version, at one worker, were 21 ms for the tree walks and 80 ms for the sums, over 29.2 million interactions.
+
+### Results
+
+100,000 bodies, random cloud, capacity 16, theta = 0.5, 16 chunks per worker, 100 steps, binaries alternating. Means of three runs, two at one worker.
+
+| Workers | Per body steps/s | Per leaf steps/s | Per body, native steps/s | Per leaf, native steps/s |
+|---:|---:|---:|---:|---:|
+| 1 | 13.10 | 14.78 | 13.77 | 20.45 |
+| 12 | 69.32 | 85.80 | 75.26 | 106.07 |
+| 24 | 72.92 | 93.67 | 76.35 | 118.79 |
+
+Traversal at 24 workers with the native build went from 10.4 to 5.9 ms and the step from 13.1 to 8.4 ms. With the vector loop, 24 workers are now faster than 12.
+
+Other workloads with the native build:
+
+| Workload | Workers | Per body steps/s | Per leaf steps/s |
+|---|---:|---:|---:|
+| Galaxy, 100,000 bodies | 12 | 65.8 | 98.9 |
+| Collapse, 100,000 bodies | 12 | 73.1 | 105.9 |
+| Random cloud, 10,000 bodies | 12 | 688.1 | 783.2 |
+| Random cloud, 1,000,000 bodies | 24 | 5.60 | 9.53 |
+
+Means of two runs, single runs for the million bodies.
+
+RMS force error at theta = 0.5 and 20,000 bodies fell from 0.3518% to 0.3159% for the random cloud.
+
+Capacity 16 is still the best choice. At one worker with the native build, capacities 8, 16, 32, 48 and 64 gave 18.2, 22.4, 20.8, 18.5 and 16.8 steps/s. Larger leaves share a walk between more bodies but have a larger rectangle, which lengthens the list. They are also more accurate: 0.275% at capacity 32.
+
+At one worker with the native build the tree walks are now a little under half of traversal, if they still cost what they did in the instrumented build.
 
 ## Reproducing the benchmarks
 
@@ -704,7 +747,7 @@ for bodies in 10000 100000; do
 done
 ```
 
-Add `--galaxy` to use the galaxy scenario instead of the default random cloud. Simulation initialisation, including the first acceleration calculation, is excluded from the timed region. The HTTP server, serialisation and rendering are also excluded.
+Add `--galaxy` to use the galaxy scenario instead of the default random cloud. Galaxy figures up to and including section 22 were measured with the scenario that is now `--collapse`. Simulation initialisation, including the first acceleration calculation, is excluded from the timed region. The HTTP server, serialisation and rendering are also excluded.
 
 Keep the machine's power profile consistent when comparing results. Repeat measurements where possible, and compare the same scenario, body count, theta, step count and worker/chunk configuration. Unless otherwise stated, results above are individual runs, not averages.
 
@@ -752,13 +795,13 @@ Run on mains power with a charged battery. Section 16 describes a run at about 2
 
 ## Next experiments
 
-The 30 timesteps per second target at 100,000 bodies and theta = 0.5 is met with a wide margin (section 22). Traversal is 80% of the step, so most of what is left is there.
+The 30 timesteps per second target at 100,000 bodies and theta = 0.5 is met with a wide margin (sections 22 and 24). Traversal is about 70% of the step, so most of what is left is there.
 
-1. Find out why 24 workers are no faster than 12, and whether 12 workers end up on 12 separate cores. Pin threads and compare.
+1. Find out whether 12 workers end up on 12 separate cores. Pin threads and compare. Since section 24, 24 workers are faster than 12.
 2. Collect hardware counters for the section 15 binary and the current one, with controlled CPU affinity, to confirm that the gains are cache misses and see what remains.
 3. Run the bounding box, counting and scatter passes of construction on the workers. They are about 1 ms of the 2 ms construction takes.
-4. Vectorise the node interactions, which are still scalar. One way is to collect the accepted nodes of a traversal into a list and sum the list four at a time.
-5. Traverse once per leaf instead of once per body, sharing the list of accepted nodes between the bodies of the leaf.
+4. Make the tree walks cheaper. Sibling leaves repeat most of each other's walk; a walk that descends the tree once and hands each node's accepted list down to its children would share that work.
+5. Calculate the force factor in 32-bit floats, which doubles the number of lanes. It would put a floor of about 1e-7 under the relative force error, so the theta = 0 spec would need a tolerance.
 6. Find out why descending three levels per body was seven times slower in the default build than with `--mcpu native` (section 21).
 7. Stop allocating the result array every step.
 

@@ -22,6 +22,12 @@ The default scenario is a randomly distributed cloud of bodies. For something a 
 crystal run src/gravitas.cr --release -- serve --galaxy
 ```
 
+With `--collapse` the disk is far too heavy for its own rotation. It falls in on itself and throws bodies out:
+
+```sh
+crystal run src/gravitas.cr --release -- serve --collapse
+```
+
 Use Space to pause, T to toggle trails and the mouse wheel to zoom.
 
 ## Performance

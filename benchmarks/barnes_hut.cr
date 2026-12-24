@@ -5,9 +5,13 @@ require "../src/barnes_hut"
 
 count = ENV.fetch("BODIES", "10000").to_i
 
-bodies = ARGV.includes?("--galaxy") ?
-  Gravitas::Scenarios.galaxy(count) :
-  Gravitas::Scenarios.random_cloud(count)
+bodies = if ARGV.includes?("--galaxy")
+           Gravitas::Scenarios.galaxy(count)
+         elsif ARGV.includes?("--collapse")
+           Gravitas::Scenarios.collapse(count)
+         else
+           Gravitas::Scenarios.random_cloud(count)
+         end
 
 expected = [] of Gravitas::Physics::Acceleration
 

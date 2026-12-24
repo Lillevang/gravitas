@@ -16,7 +16,13 @@ theta = ENV.fetch("THETA", "0.5").to_f64
 chunks = ENV.fetch("CHUNKS", "8").to_i
 steps = ENV.fetch("STEPS", "100").to_i
 profile = ENV.fetch("PROFILE", "0") == "1"
-bodies = ARGV.includes?("--galaxy") ? Gravitas::Scenarios.galaxy(count) : Gravitas::Scenarios.random_cloud(count)
+bodies = if ARGV.includes?("--galaxy")
+           Gravitas::Scenarios.galaxy(count)
+         elsif ARGV.includes?("--collapse")
+           Gravitas::Scenarios.collapse(count)
+         else
+           Gravitas::Scenarios.random_cloud(count)
+         end
 
 raise ArgumentError.new("Invalid body count") if count < 1
 raise ArgumentError.new("Invalid step count") if steps < 1

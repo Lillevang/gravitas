@@ -573,8 +573,9 @@ module Gravitas
         @size * @size
       end
 
-      def contains?(x : Float64, y : Float64) : Bool
-        x >= @x && x <= @x + @size && y >= @y && y <= @y + @size
+      # Whether the node's square and the given rectangle share a point.
+      def touches?(min_x : Float64, min_y : Float64, max_x : Float64, max_y : Float64) : Bool
+        max_x >= @x && min_x <= @x + @size && max_y >= @y && min_y <= @y + @size
       end
     end
   end
