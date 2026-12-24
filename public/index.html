@@ -32,14 +32,49 @@
     const ctx = canvas.getContext("2d");
     const metrics = document.getElementById("metrics");
 
+    // Bodies heavier than this are drawn as discs, the rest as points.
+    const HEAVY = 100;
+
     let zoom = 3;
     let running = true;
     let trails = true;
-    let steps = 0;
+
+    // One brightness value per pixel, turned into colours through the
+    // palette. Drawing 100,000 bodies as canvas paths took most of a frame;
+    // this takes a few milliseconds.
+    //
+    // `density` is what the bodies add up to in this frame alone, and
+    // `brightness` is what is shown: the density, or the fading trail of
+    // earlier frames where that is brighter.
+    let density = new Uint8Array(0);
+    let brightness = new Uint8Array(0);
+    let image = null;
+    let pixels = null;
+
+    const palette = new Uint32Array(256);
+
+    for (let level = 0; level < 256; level++) {
+      // From the background colour, through pale blue, to white.
+      const t = level / 255;
+      const glow = Math.min(1, t * 1.6);
+      const white = Math.max(0, t * 1.6 - 1) / 0.6;
+
+      const r = 5 + (196 - 5) * glow + (255 - 196) * white;
+      const g = 8 + (216 - 8) * glow + (255 - 216) * white;
+      const b = 16 + (255 - 16) * glow;
+
+      // ImageData is red, green, blue, alpha in memory order.
+      palette[level] = (255 << 24) | (b << 16) | (g << 8) | r;
+    }
 
     function resize() {
       canvas.width = window.innerWidth;
       canvas.height = window.innerHeight;
+
+      density = new Uint8Array(canvas.width * canvas.height);
+      brightness = new Uint8Array(canvas.width * canvas.height);
+      image = ctx.createImageData(canvas.width, canvas.height);
+      pixels = new Uint32Array(image.data.buffer);
     }
 
     window.addEventListener("resize", resize);
@@ -54,45 +89,109 @@
       if (event.code === "KeyT") trails = !trails;
     });
 
-    async function frame() {
-      if (running) {
-        const start = performance.now();
-        const response = await fetch("/step");
-        const bodies = await response.json();
+    async function floats(path) {
+      const response = await fetch(path);
+      const values = new Float32Array(await response.arrayBuffer());
 
-        ctx.fillStyle = trails
-          ? "rgba(5, 8, 16, 0.05)"
-          : "#050810";
-
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-        for (const [x, y, mass] of bodies) {
-          const px = canvas.width / 2 + x * zoom;
-          const py = canvas.height / 2 + y * zoom;
-          const radius = Math.min(6, Math.sqrt(mass));
-          
-          ctx.beginPath();
-          ctx.arc(px, py, radius, 0, Math.PI * 2);
-          ctx.fillStyle = mass > 100 ? "#ffd280" : "#c4d8ff";
-          ctx.fill();
-        }
-
-        steps += 10;
-
-        metrics.innerText = [
-          `GRAVITAS`,
-          `Bodies: ${bodies.length}`,
-          `Step: ${steps}`,
-          `Frame: ${(performance.now() - start).toFixed(1)} ms`,
-          `Zoom: ${zoom.toFixed(2)}`,
-          `Space: pause | T: trails | Scroll: zoom`
-        ].join("\n");
-      }
-
-      requestAnimationFrame(frame);
+      return [values, response.headers.get("X-Step")];
     }
 
-    frame();
+    function draw(positions, masses) {
+      const width = canvas.width;
+      const height = canvas.height;
+      const count = masses.length;
+
+      density.fill(0);
+
+      // Few bodies get larger and brighter points, or they are hard to see.
+      const size = count > 20000 ? 1 : 2;
+      const light = count > 20000 ? 56 : 255;
+
+      const centreX = width / 2;
+      const centreY = height / 2;
+
+      for (let i = 0; i < count; i++) {
+        const px = Math.floor(centreX + positions[2 * i] * zoom);
+        const py = Math.floor(centreY + positions[2 * i + 1] * zoom);
+
+        if (px < 0 || py < 0 || px > width - size || py > height - size) continue;
+
+        for (let dy = 0; dy < size; dy++) {
+          for (let dx = 0; dx < size; dx++) {
+            const pixel = (py + dy) * width + px + dx;
+
+            density[pixel] = Math.min(255, density[pixel] + light);
+          }
+        }
+      }
+
+      const fade = trails ? 218 : 0;
+
+      for (let i = 0; i < brightness.length; i++) {
+        const trail = (brightness[i] * fade) >> 8;
+        const level = density[i] > trail ? density[i] : trail;
+
+        brightness[i] = level;
+        pixels[i] = palette[level];
+      }
+
+      ctx.putImageData(image, 0, 0);
+
+      ctx.fillStyle = "#ffd280";
+
+      for (let i = 0; i < count; i++) {
+        if (masses[i] <= HEAVY) continue;
+
+        ctx.beginPath();
+        ctx.arc(
+          centreX + positions[2 * i] * zoom,
+          centreY + positions[2 * i + 1] * zoom,
+          Math.min(6, Math.sqrt(masses[i])), 0, Math.PI * 2
+        );
+        ctx.fill();
+      }
+    }
+
+    async function run() {
+      const [masses] = await floats("/masses");
+
+      let rate = 0;
+      let last = performance.now();
+
+      async function frame() {
+        if (running) {
+          const start = performance.now();
+          const [positions, step] = await floats("/step");
+          const fetched = performance.now();
+
+          draw(positions, masses);
+
+          const now = performance.now();
+
+          rate = 0.9 * rate + 0.1 * (1000 / (now - last));
+          last = now;
+
+          metrics.innerText = [
+            `GRAVITAS`,
+            `Bodies: ${masses.length}`,
+            `Step: ${step}`,
+            `Step and transfer: ${(fetched - start).toFixed(1)} ms`,
+            `Draw: ${(now - fetched).toFixed(1)} ms`,
+            `Frames/s: ${rate.toFixed(0)}`,
+            `Zoom: ${zoom.toFixed(2)}`,
+            `Space: pause | T: trails | Scroll: zoom`
+          ].join("\n");
+        } else {
+          last = performance.now();
+        }
+
+        requestAnimationFrame(frame);
+      }
+
+      frame();
+    }
+
+    run();
   </script>
 </body>
 </html>

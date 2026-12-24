@@ -646,6 +646,33 @@ Scaling from 1 to 12 workers is 5.6 times, and going from 12 to 24 adds nothing 
 
 All 28 specs pass, including new ones for the parallel build, for rebuilding a tree in place and for identical accelerations at 1, 2 and 24 workers.
 
+## 23. Serving and the galaxy scenario (2026-12-24)
+
+### Serving
+
+The browser view had not kept up with the simulation. With 100,000 bodies at 12 workers, a timestep took about 13 ms, but the page reported 84 to 112 ms per frame. `/step` alone took 39 to 50 ms measured with `curl`, because it wrote 5.8 MB of JSON, and the page then drew every body as a canvas path.
+
+`/step` now returns the positions as 32-bit floats, 800,000 bytes for 100,000 bodies, and the masses are fetched once from `/masses`. The page adds the bodies into a brightness buffer and writes it to the canvas as one image.
+
+| | JSON and canvas paths | Floats and pixel buffer |
+|---|---:|---:|
+| `/step` with `curl` (ms) | 39 to 50 | 18 to 20 |
+| Fetch in the page (ms) | not measured separately | about 18 |
+| Draw in the page (ms) | not measured separately | 1.7 to 2.5 |
+| Whole frame in the page (ms) | 84 to 112 | about 21 |
+
+Measured in headless Chromium at 921 by 1012 pixels, with the server built with `--mcpu native`. The two columns also differ in scenario: the first was measured with the old galaxy and the second with the new one described below, whose timestep is about 2 ms slower.
+
+### Galaxy scenario
+
+The old galaxy gave every body the orbital speed for the central mass alone. With 100,000 bodies the disc weighed about 25 times the central mass, so the bodies were far too slow for the gravity they felt. In a 20,000-body run the radius holding half the bodies went from 71 to 32 in 500 steps and reached 286 by step 3,000, with bodies thrown out past 48,000.
+
+The new one sets each body's speed from the central mass plus the disc mass inside its radius, uses an exponential disc, and adds a small random velocity. The disc's total mass is a parameter, 30% of the central mass by default, so a body's mass now depends on the body count. At 50,000 bodies the radius holding half the bodies stayed between 38.4 and 40.4 over 4,000 steps, and spiral arms formed and lasted.
+
+A disc as heavy as the central mass also held together but its arms had mostly dissolved by step 3,000, and at twice the central mass bodies were thrown out past 9,000.
+
+Galaxy figures before this section, including those in section 22, are for the old scenario. The new one runs at 63 to 68 steps/s at 12 workers with the native build, against 74.6 for the old.
+
 ## Reproducing the benchmarks
 
 ```sh
