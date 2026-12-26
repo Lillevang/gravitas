@@ -16,6 +16,15 @@ module Gravitas
     # pass and its subtrees are handed to the workers.
     BUCKET_MINIMUM = 4096
 
+    # A pass over the bodies is only divided between the workers in parts
+    # of at least this many bodies.
+    SLICE_MINIMUM = 8192
+
+    # And into at most this many parts. With 100,000 bodies and 24 workers,
+    # 24 parts made construction slower than one thread did, and 8 was the
+    # fastest; with 12 workers, 12 parts were slightly faster than 8.
+    SLICE_MAXIMUM = 8
+
     # The top levels are built in one pass by sorting the bodies into the
     # cells of a grid that many quadtree levels deep.
     BUCKET_LEVELS =  3
@@ -101,17 +110,7 @@ module Gravitas
       reserve(count)
       @body_count = count
 
-      first = bodies.first
-
-      min_x = max_x = first.x
-      min_y = max_y = first.y
-
-      bodies.each do |body|
-        min_x = body.x if body.x < min_x
-        max_x = body.x if body.x > max_x
-        min_y = body.y if body.y < min_y
-        max_y = body.y if body.y > max_y
-      end
+      min_x, min_y, max_x, max_y = extent(bodies, parallel)
 
       size = Math.max(max_x - min_x, max_y - min_y)
       size = Math.max(size * 1.00001, MIN_SIZE)
@@ -131,6 +130,76 @@ module Gravitas
         end
 
         populate(@nodes, 0, 0, count, 0)
+      end
+    end
+
+    # The smallest and largest coordinates among the bodies.
+    private def extent(bodies : Array(Body), parallel : Physics::Parallel?) : {Float64, Float64, Float64, Float64}
+      slices = slice_count(bodies.size, parallel)
+      source = bodies.to_unsafe
+
+      # Four values per slice: its own smallest and largest coordinates.
+      extents = Pointer(Float64).malloc(slices * 4)
+
+      each_slice(bodies.size, slices, parallel) do |slice, first, last|
+        min_x = max_x = source[first].x
+        min_y = max_y = source[first].y
+
+        (first + 1...last).each do |i|
+          body = source[i]
+
+          min_x = body.x if body.x < min_x
+          max_x = body.x if body.x > max_x
+          min_y = body.y if body.y < min_y
+          max_y = body.y if body.y > max_y
+        end
+
+        extents[slice * 4] = min_x
+        extents[slice * 4 + 1] = min_y
+        extents[slice * 4 + 2] = max_x
+        extents[slice * 4 + 3] = max_y
+      end
+
+      min_x = extents[0]
+      min_y = extents[1]
+      max_x = extents[2]
+      max_y = extents[3]
+
+      (1...slices).each do |slice|
+        min_x = Math.min(min_x, extents[slice * 4])
+        min_y = Math.min(min_y, extents[slice * 4 + 1])
+        max_x = Math.max(max_x, extents[slice * 4 + 2])
+        max_y = Math.max(max_y, extents[slice * 4 + 3])
+      end
+
+      {min_x, min_y, max_x, max_y}
+    end
+
+    # How many parts to divide a pass over `count` bodies into: one per
+    # worker, within the limits above.
+    private def slice_count(count : Int32, parallel : Physics::Parallel?) : Int32
+      return 1 unless parallel
+
+      Math.min(Math.min(parallel.workers, SLICE_MAXIMUM), count // SLICE_MINIMUM).clamp(1, nil)
+    end
+
+    # Divides 0...count into `slices` consecutive parts and calls the block
+    # with the number of each part and its first...last, on the workers when
+    # there is more than one part. The block then runs on several threads at
+    # once.
+    private def each_slice(count : Int32, slices : Int32, parallel : Physics::Parallel?, &block : Int32, Int32, Int32 ->) : Nil
+      bounds = ->(slice : Int32) { (slice.to_i64 * count // slices).to_i }
+
+      if parallel && slices > 1
+        parallel.run(slices, slices) do |first, last|
+          (first...last).each do |slice|
+            block.call(slice, bounds.call(slice), bounds.call(slice + 1))
+          end
+        end
+      else
+        slices.times do |slice|
+          block.call(slice, bounds.call(slice), bounds.call(slice + 1))
+        end
       end
     end
 
@@ -172,7 +241,7 @@ module Gravitas
     # below are built on the workers, each into its own node array, and then
     # appended to the shared node array.
     private def populate_bucketed(bodies : Array(Body), parallel : Physics::Parallel?) : Nil
-      sort_into_buckets(bodies)
+      sort_into_buckets(bodies, parallel)
 
       @tasks.clear
       @split_nodes.clear
@@ -236,16 +305,17 @@ module Gravitas
     # their order within each cell. A cell's key is the path of quadrants
     # that leads to it, so a body lands in the cell the level-by-level build
     # would put it in.
-    private def sort_into_buckets(bodies : Array(Body)) : Nil
+    private def sort_into_buckets(bodies : Array(Body), parallel : Physics::Parallel?) : Nil
       root = @nodes[0]
       keys = @keys
       particles = @particles
+      source = bodies.to_unsafe
 
       # Where each column and row of the grid starts, found with the same
       # additions as `add_children`, so they are the very coordinates the
       # nodes at that depth get.
-      columns = uninitialized Float64[GRID_SIZE]
-      rows = uninitialized Float64[GRID_SIZE]
+      columns = Pointer(Float64).malloc(GRID_SIZE)
+      rows = Pointer(Float64).malloc(GRID_SIZE)
 
       GRID_SIZE.times do |cell|
         x = root.x
@@ -265,41 +335,71 @@ module Gravitas
         rows[cell] = y
       end
 
-      counts = StaticArray(Int32, BUCKETS).new(0)
+      # Both passes are divided into slices of consecutive bodies. Each
+      # slice counts its own bodies per cell, and is then given its own
+      # range within every cell, after the slices before it, so the bodies
+      # of a cell stay in their original order.
+      slices = slice_count(bodies.size, parallel)
+      slice_counts = Pointer(Int32).malloc(slices * BUCKETS)
 
-      bodies.each_with_index do |body, i|
-        # Descending the tree is a binary search for the body's column and
-        # row. Counting the starts at or below the body finds the same
-        # cell without branches, which would be mispredicted half the time.
-        column = 0
-        row = 0
+      each_slice(bodies.size, slices, parallel) do |slice, first, last|
+        counts = StaticArray(Int32, BUCKETS).new(0)
 
-        (1...GRID_SIZE).each do |cell|
-          column += (body.x >= columns.to_unsafe[cell]).to_unsafe
-          row += (body.y >= rows.to_unsafe[cell]).to_unsafe
+        (first...last).each do |i|
+          body = source[i]
+
+          # Descending the tree is a binary search for the body's column
+          # and row. Counting the starts at or below the body finds the
+          # same cell without branches, which would be mispredicted half
+          # the time.
+          column = 0
+          row = 0
+
+          (1...GRID_SIZE).each do |cell|
+            column += (body.x >= columns[cell]).to_unsafe
+            row += (body.y >= rows[cell]).to_unsafe
+          end
+
+          key = QUADRANT_PATHS.to_unsafe[row * GRID_SIZE + column]
+
+          keys[i] = key
+          counts.to_unsafe[key] += 1
         end
 
-        key = QUADRANT_PATHS.to_unsafe[row * GRID_SIZE + column]
-
-        keys[i] = key
-        counts.to_unsafe[key] += 1
+        (slice_counts + slice * BUCKETS).copy_from(counts.to_unsafe, BUCKETS)
       end
 
       bounds = uninitialized Int32[65]
       bounds[0] = 0
 
+      # Turns each slice's count for a cell into where that slice starts
+      # writing in the cell.
       BUCKETS.times do |cell|
-        bounds[cell + 1] = bounds[cell] + counts[cell]
+        position = bounds[cell]
+
+        slices.times do |slice|
+          size = slice_counts[slice * BUCKETS + cell]
+
+          slice_counts[slice * BUCKETS + cell] = position
+          position += size
+        end
+
+        bounds[cell + 1] = position
       end
 
       @bucket_bounds = bounds
-      cursors = bounds.to_unsafe
 
-      bodies.each_with_index do |body, i|
-        key = keys[i]
+      each_slice(bodies.size, slices, parallel) do |slice, first, last|
+        cursors = uninitialized Int32[BUCKETS]
+        cursors.to_unsafe.copy_from(slice_counts + slice * BUCKETS, BUCKETS)
 
-        particles[cursors[key]] = Particle.new(body.x, body.y, body.mass, i)
-        cursors[key] += 1
+        (first...last).each do |i|
+          body = source[i]
+          key = keys[i]
+
+          particles[cursors.to_unsafe[key]] = Particle.new(body.x, body.y, body.mass, i)
+          cursors.to_unsafe[key] += 1
+        end
       end
     end
 

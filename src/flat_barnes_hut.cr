@@ -8,11 +8,31 @@ module Gravitas
       # at most three entries per level and one more.
       STACK_SIZE = 128
 
+      # See `small`.
+      SMALL_WORKERS = 8
+
+      # The fewest bodies in a piece of traversal handed to a worker. Smaller
+      # pieces cost more to hand out than they take to calculate: 10,000
+      # bodies in 384 pieces on 24 workers ran at a fifth of the speed of 24
+      # pieces.
+      CHUNK_MINIMUM = 256
+
       getter theta : Float64
       getter build_time : Time::Span = Time::Span.zero
       getter traversal_time : Time::Span = Time::Span.zero
 
-      @parallel : Parallel?
+      # The workers, when there is more than one.
+      getter parallel : Parallel?
+
+      # A smaller set of workers for work that is handed out in a few short
+      # pieces: building the tree, and updating the bodies afterwards. Every
+      # piece handed out wakes a sleeping thread, and with many threads and
+      # short pieces most of them wake up to find the work already taken.
+      # At 24 workers that doubled the time it took to build the tree. Nil
+      # when there is one worker, and the same as `parallel` up to
+      # `SMALL_WORKERS`.
+      getter small : Parallel?
+
       @tree = FlatQuadTree.new
 
       # Interaction lists that are not in use. A chunk of work borrows one,
@@ -32,25 +52,40 @@ module Gravitas
         @theta_squared = @theta * @theta
 
         @parallel = workers > 1 ? Parallel.new(workers, chunks_per_worker) : nil
+        @small = workers > SMALL_WORKERS ? Parallel.new(SMALL_WORKERS, 1) : @parallel
       end
 
-      def accelerations(bodies : Array(Body)) : Array(Acceleration)
+      # Calculates the acceleration of every body. The result is written
+      # to `results` when it is given and has the right size, which saves
+      # allocating an array every timestep.
+      def accelerations(
+        bodies : Array(Body),
+        results : Array(Acceleration)? = nil,
+      ) : Array(Acceleration)
         return [] of Acceleration if bodies.empty?
 
         started = Time.instant
 
         tree = @tree
-        tree.rebuild(bodies, @parallel)
+        tree.rebuild(bodies, @small)
 
         built = Time.instant
 
-        results = Array(Acceleration).new(bodies.size, {0.0, 0.0})
+        unless results && results.size == bodies.size
+          results = Array(Acceleration).new(bodies.size, {0.0, 0.0})
+        end
+
         output = results.to_unsafe
 
         # The work is divided by node, and every leaf among the nodes
         # calculates the accelerations of its own bodies.
         if parallel = @parallel
-          parallel.run(tree.node_count) do |first, last|
+          chunks = Math.min(
+            parallel.workers * parallel.chunks_per_worker,
+            bodies.size // CHUNK_MINIMUM
+          ).clamp(1, nil)
+
+          parallel.run(tree.node_count, chunks) do |first, last|
             traverse_leaves(tree, output, first, last)
           end
         else
@@ -187,6 +222,15 @@ module Gravitas
       # has no sum in it, so its iterations are independent. The second
       # adds them up, which has to happen in a fixed order, and keeps four
       # sums going so the additions need not wait for each other.
+      #
+      # The first pass takes the difference in position in 64 bits and
+      # does the rest in 32-bit floats, which makes the square root and the
+      # division about twice as fast. It limits the accuracy of a force to
+      # about seven digits, far finer than the opening angle allows at any
+      # theta worth using, but with theta zero the result is no longer the
+      # direct sum to the last digit. Positions as 32-bit floats would lose
+      # more: the difference between two close bodies has few digits left.
+      # The sums are kept in 64 bits.
       @[AlwaysInline]
       private def sum(list : InteractionList, x : Float64, y : Float64) : Acceleration
         xs = list.xs
@@ -196,14 +240,19 @@ module Gravitas
         fy = list.fy
         count = list.size
 
+        softening = (SOFTENING ** 2).to_f32
+        g = G.to_f32
+
         i = 0
 
         while i < count
-          dx = xs[i] - x
-          dy = ys[i] - y
+          # Unchecked conversions: a checked one can raise, and a loop
+          # that can raise is not vectorised.
+          dx = (xs[i] - x).to_f32!
+          dy = (ys[i] - y).to_f32!
 
-          r2 = dx * dx + dy * dy + SOFTENING ** 2
-          factor = G * masses[i] / (r2 * Math.sqrt(r2))
+          r2 = dx * dx + dy * dy + softening
+          factor = g * masses[i] / (r2 * Math.sqrt(r2))
 
           fx[i] = dx * factor
           fy[i] = dy * factor
@@ -260,9 +309,9 @@ module Gravitas
       private class InteractionList
         getter xs : Pointer(Float64)
         getter ys : Pointer(Float64)
-        getter masses : Pointer(Float64)
-        getter fx : Pointer(Float64)
-        getter fy : Pointer(Float64)
+        getter masses : Pointer(Float32)
+        getter fx : Pointer(Float32)
+        getter fy : Pointer(Float32)
         getter size : Int32 = 0
 
         @capacity : Int32 = 1024
@@ -270,9 +319,9 @@ module Gravitas
         def initialize
           @xs = Pointer(Float64).malloc(@capacity)
           @ys = Pointer(Float64).malloc(@capacity)
-          @masses = Pointer(Float64).malloc(@capacity)
-          @fx = Pointer(Float64).malloc(@capacity)
-          @fy = Pointer(Float64).malloc(@capacity)
+          @masses = Pointer(Float32).malloc(@capacity)
+          @fx = Pointer(Float32).malloc(@capacity)
+          @fy = Pointer(Float32).malloc(@capacity)
         end
 
         def clear : Nil
@@ -284,7 +333,7 @@ module Gravitas
 
           @xs[@size] = x
           @ys[@size] = y
-          @masses[@size] = mass
+          @masses[@size] = mass.to_f32
 
           @size += 1
         end
@@ -294,7 +343,10 @@ module Gravitas
 
           (@xs + @size).copy_from(xs, count)
           (@ys + @size).copy_from(ys, count)
-          (@masses + @size).copy_from(masses, count)
+
+          count.times do |i|
+            @masses[@size + i] = masses[i].to_f32
+          end
 
           @size += count
         end

@@ -3,7 +3,9 @@ require "../src/flat_barnes_hut"
 
 describe Gravitas::Physics::FlatBarnesHut do
   # The two implementations only agree when nothing is approximated: the
-  # flat one also treats distant leaves as a single body.
+  # flat one also treats distant leaves as a single body. Even then they
+  # agree to about seven digits and no further, because the flat one
+  # calculates each contribution in 32-bit floats.
   it "matches the original Barnes-Hut implementation with theta zero" do
     [1000, 6000].each do |count|
       bodies = Gravitas::Scenarios.random_cloud(count)
@@ -16,11 +18,16 @@ describe Gravitas::Physics::FlatBarnesHut do
 
       actual.size.should eq(expected.size)
 
+      # The tolerance is relative to the typical acceleration, not each
+      # body's own: where large contributions nearly cancel, the result
+      # is small and their rounding is not.
+      typical = Math.sqrt(expected.sum { |(ex, ey)| ex ** 2 + ey ** 2 } / expected.size)
+
       actual.each_with_index do |(ax, ay), i|
         ex, ey = expected[i]
 
-        ax.should be_close(ex, 1e-10)
-        ay.should be_close(ey, 1e-10)
+        ax.should be_close(ex, 1e-5 * typical)
+        ay.should be_close(ey, 1e-5 * typical)
       end
     end
   end

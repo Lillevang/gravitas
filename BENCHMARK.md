@@ -716,6 +716,196 @@ Capacity 16 is still the best choice. At one worker with the native build, capac
 
 At one worker with the native build the tree walks are now a little under half of traversal, if they still cost what they did in the instrumented build.
 
+## 25. The rest of the step, and a free-running server (2026-12-25)
+
+All figures in this section were measured on battery, at 89% to 93% charge, with the native build. Compare them with each other and not with earlier sections.
+
+### Velocity updates and the result array
+
+The two loops that update velocities and positions ran on one thread, and traversal allocated a new result array every step. The array is now reused, and the loops run on the workers in at most 8 parts.
+
+| Workers | Kick and drift before (ms) | After (ms) | Final kick before (ms) | After (ms) |
+|---:|---:|---:|---:|---:|
+| 12 | 0.24 | 0.13 | 0.59 | 0.30 |
+| 24 | 0.29 | 0.25 | 0.71 | 0.40 |
+
+Single profiled runs.
+
+### Construction passes on the workers
+
+The bounding box, the counting pass and the scatter pass of section 21 are now divided into slices of consecutive bodies. Each slice counts its own bodies per grid cell and is then given its own range within every cell, after the slices before it, so the order within a cell is unchanged.
+
+How many slices matters, and more is not better. Construction time per step, means of two runs:
+
+| Slices | 12 workers (ms) | 24 workers (ms) |
+|---:|---:|---:|
+| 1 | 2.28 | 2.69 |
+| 4 | 1.67 | 2.48 |
+| 8 | 1.56 | 2.43 |
+| 12 | 1.44 | 2.67 |
+| 24 | 1.46 | 3.49 |
+
+With 24 workers, 24 slices made construction slower than one thread did. I have not found out why handing out short pieces of work costs so much more with 24 workers than with 12; the same showed up for subtree size in section 17. The limit is set to 8.
+
+### Results
+
+100,000 bodies, random cloud, capacity 16, theta = 0.5, 16 chunks per worker, 100 steps, binaries alternating, means of three runs.
+
+| Workers | Before steps/s | After steps/s | Build before (ms) | Build after (ms) | Step before (ms) | Step after (ms) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 12 | 105.4 | 114.6 | 2.15 | 1.37 | 9.49 | 8.73 |
+| 24 | 115.6 | 115.7 | 2.36 | 2.46 | 8.65 | 8.64 |
+
+At 12 workers the step is 9% faster. At 24 workers there is no gain: the faster velocity updates are offset by slightly slower construction. An earlier run of the same comparison, before the slice minimum was raised from 4,096 to 8,192 bodies, gave 13% at 12 workers and 3% at 24. With 10,000 bodies the two versions are within 2% of each other.
+
+12 and 24 workers are now equally fast.
+
+### Free-running server
+
+The server stepped the simulation once per request, so the page's frame rate limited the simulation to about 40 steps/s. The simulation now runs on a thread of its own for as long as a page keeps asking for positions, and a request is answered between two timesteps with the positions at that moment. It stops half a second after the last request.
+
+In headless Chromium with the galaxy at 100,000 bodies and 12 workers, the page showed 94 to 97 steps/s at 62 to 71 frames per second.
+
+### Drawing with WebGL
+
+The page built its picture in JavaScript, with a loop over every pixel per frame. In a 921 by 1012 window that took 3 to 5 ms, but at about 2400 by 1300 in Firefox it took 19 ms and held the page at 31 frames per second.
+
+The picture is now built on the graphics card: the bodies are drawn as points that add up to a density, the trail is kept in a texture that fades, and a last pass turns brightness into colour. In the headless browser the draw call returns in 0.1 to 0.3 ms and the page showed 91 to 101 frames per second at 95 to 102 steps/s. That figure only covers handing the work to the graphics card, not the time it spends on it, and I have not measured the full-screen case that was slow.
+
+## 26. Force factor in 32-bit floats (2026-12-25)
+
+The first pass of the sum in section 24 calculates a mass divided by a distance cubed for every interaction, which costs a square root and a division. That part now runs in 32-bit floats. The difference in position is still taken in 64 bits and the sums are kept in 64 bits.
+
+Measured on battery, like section 25.
+
+### Two versions that did not stay
+
+Storing the interaction list itself as 32-bit floats, with positions relative to the centre of the leaf, was the first attempt. It was fast, but less accurate than I had estimated. At theta = 0 one body in a 6,000-body cloud was off by 5e-6 of its acceleration: it had a close neighbour, and the difference between two nearby 32-bit positions has few digits left.
+
+Taking the difference in 64 bits and converting it fixed the accuracy, and ran at less than half the speed: 12.1 steps/s at one worker against 26.1. `Float64#to_f32` checks for overflow and can raise, and a loop that can raise is not vectorised. With the unchecked `to_f32!` the loop is vectorised again and as fast as the all-32-bit version.
+
+### Results
+
+100,000 bodies, random cloud, capacity 16, theta = 0.5, 16 chunks per worker, 100 steps, native build, binaries alternating. Means of three runs, two at one worker.
+
+| Workers | 64-bit steps/s | 32-bit factor steps/s | Traversal, 64-bit (ms) | Traversal, 32-bit factor (ms) |
+|---:|---:|---:|---:|---:|
+| 1 | 21.1 | 26.4 | 44.4 | 34.9 |
+| 12 | 128.4 | 144.7 | 6.49 | 5.57 |
+| 24 | 132.2 | 132.2 | 5.20 | 4.58 |
+
+At 24 workers traversal is 12% faster, but construction took 2.27 ms in the new binary against 1.92 ms in the old, and the step came out the same. Construction code is identical in the two binaries and I do not know where the difference comes from. An earlier set of runs gave 124.0 against 130.9 steps/s at 24 workers. 12 workers are now faster than 24.
+
+With 12 workers the galaxy went from 106.3 to 117.5 steps/s and a million bodies from 9.22 to 10.71.
+
+With the default x86-64 target the gain at one worker is smaller, 15.4 to 17.3 steps/s. The all-32-bit version reached 21.9 there, since it has no conversion in the loop.
+
+### Accuracy
+
+At theta = 0.5 the RMS force error is unchanged: 0.3159% for the random cloud at 20,000 bodies, to four digits. At theta = 0 the worst body is off by 6e-6 of its own acceleration and the RMS error rounds to zero at the four decimals the benchmark prints. The all-32-bit version had 1e-6 RMS and 5.7e-5 for the worst body.
+
+The theta = 0 spec against the original implementation now allows a difference of 1e-5 of the typical acceleration.
+
+## 27. All stages on mains, and why 24 workers lost to 12 (2026-12-25)
+
+### The stages measured together
+
+Sections 16 to 26 were measured on three days and in different power states. This is one run of the binaries I still have from each stage, on mains with the battery at 77% and charging. 100,000 bodies, random cloud, capacity 16, theta = 0.5, 16 chunks per worker, 100 steps, binaries alternating, median of three runs.
+
+| Stage | Section | 12 workers steps/s | 24 workers steps/s |
+|---|---:|---:|---:|
+| Flat tree | 15 | 19.2 | 21.1 |
+| Tree-order traversal | 16 | 26.7 | 27.2 |
+| Packed bodies, iterative walk | 18 | 46.9 | 45.8 |
+| Opening test on leaves, vector loop | 22 | 73.5 | 74.8 |
+| One tree walk per leaf, native | 24 | 112.2 | 122.9 |
+| 32-bit force factor, native | 26 | 137.4 | 129.0 |
+
+The figures agree with the earlier sections to within a few percent, and with the battery runs of sections 25 and 26. A first pass of this run came out about 20% low across the board while something else on the machine was using the disk, and I discarded it.
+
+Direct summation with the current binary took 26.4 s per step on one thread (0.038 steps/s, 2 steps) and 3.45 s on 24 (0.29 steps/s, 6 steps). The first parallel Barnes-Hut from section 15 (10.69 steps/s) no longer exists as a binary and was not measured again. The original tree as it is now, with capacity 16, did 16.2 steps/s at 24 workers.
+
+### 24 workers against 12
+
+The last row is the odd one: 24 workers were slower than 12. Traversal was faster with 24, 4.96 against 5.76 ms, but construction took 2.16 ms against 1.09.
+
+Pinning did not explain it. Means of three runs:
+
+| Workers | Allowed CPUs | Steps/s | Construction (ms) | Traversal (ms) |
+|---:|---|---:|---:|---:|
+| 12 | all | 140.3 | 1.09 | 5.76 |
+| 12 | one thread on each of the 12 cores | 127.2 | 1.27 | 6.26 |
+| 12 | both threads of 6 cores | 110.5 | 1.27 | 7.53 |
+| 24 | all | 128.6 | 2.16 | 4.96 |
+| 24 | one thread on each of the 12 cores | 129.3 | 1.46 | 5.92 |
+
+Left alone, the kernel already spreads 12 workers over 12 cores, and does it better than my pinning. I do not know why pinning costs 9%; the main thread then shares a core with a worker, which may be it. The second thread of each core is worth about 14% in traversal.
+
+The same runs give a rough measure of the two kinds of core. Median of three runs, with the workers confined to one kind:
+
+| Workers | Allowed CPUs | Steps/s |
+|---:|---|---:|
+| 4 | one thread on each Zen 5 core | 79.1 |
+| 8 | both threads of the Zen 5 cores | 95.2 |
+| 8 | one thread on each Zen 5c core | 113.9 |
+| 16 | both threads of the Zen 5c cores | 125.9 |
+
+Per core that is 19.8 steps/s for a Zen 5 core and 14.2 for a Zen 5c core, so the small core did about 72% of the work of the large one here. The second thread added 20% on the Zen 5 cores and 11% on the Zen 5c cores. The third run of this set was slower throughout than the first two, so these are rough.
+
+Counting context switches did explain it. Per 100 steps:
+
+| Workers | Construction (ms) | Voluntary context switches | Kernel time (s) |
+|---:|---:|---:|---:|
+| 8 | 1.00 | 30,841 | 0.10 |
+| 12 | 1.07 | 52,548 | 0.27 |
+| 16 | 1.22 | 82,376 | 0.53 |
+| 20 | 1.87 | 123,678 | 1.21 |
+| 24 | 2.24 | 188,870 | 2.32 |
+
+Twice the workers gave 3.6 times the context switches and nearly nine times the kernel time. A step hands out a few hundred pieces of work, and at 24 workers the threads went to sleep 1,900 times per step.
+
+10,000 bodies showed the same thing without anything else in the way. One run each:
+
+| Workers | Pieces of traversal per step | Steps/s | Traversal (ms) | Context switches per step |
+|---:|---:|---:|---:|---:|
+| 12 | 192 | 880 | 0.59 | 571 |
+| 12 | 384 | 602 | 1.11 | 1,079 |
+| 12 | 768 | 210 | 4.23 | 4,549 |
+| 16 | 256 | 435 | 1.51 | 1,986 |
+| 20 | 320 | 217 | 3.67 | 5,021 |
+| 24 | 384 | 154 | 5.38 | 7,258 |
+| 24 | 96 | 453 | 1.12 | 2,157 |
+| 24 | 24 | 602 | 0.56 | 1,294 |
+
+At 24 workers and 384 pieces the threads slept 19 times for each piece of work, and the run was nearly six times slower than at 12 workers.
+
+In Crystal's scheduler every `spawn` into a parallel execution context ends in `wake_scheduler`, which wakes one sleeping thread unless another is already looking for work. My reading is that with short pieces the woken thread usually finds the piece already taken and goes back to sleep, and that more threads means more of them asleep to be woken. The counts above are measured, but the mechanism is a hypothesis: I read it in the standard library source and did not trace it in a running program.
+
+### Two changes
+
+- Construction and the update of the bodies now run on their own set of at most 8 workers. They hand out 8 pieces or fewer at a time, so the other threads only added wake-ups.
+- A piece of traversal covers at least 256 bodies. This changes nothing at 100,000 bodies, where the pieces were already larger.
+
+Before and after, alternating. Means of three runs at 100,000 bodies and of two at 10,000 and for the galaxy, single runs at a million.
+
+| Workload | Workers | Before steps/s | After steps/s |
+|---|---:|---:|---:|
+| Random cloud, 100,000 bodies | 12 | 135.5 | 136.9 |
+| Random cloud, 100,000 bodies | 16 | 140.2 | 143.7 |
+| Random cloud, 100,000 bodies | 24 | 127.4 | 139.9 |
+| Galaxy, 100,000 bodies | 12 | 118.7 | 118.0 |
+| Galaxy, 100,000 bodies | 24 | 112.1 | 123.8 |
+| Random cloud, 10,000 bodies | 12 | 832 | 1,390 |
+| Random cloud, 10,000 bodies | 24 | 148 | 1,370 |
+| Random cloud, 1,000,000 bodies | 12 | 10.66 | 10.58 |
+| Random cloud, 1,000,000 bodies | 24 | 11.62 | 11.65 |
+
+At 24 workers and 100,000 bodies the context switches fell from 1,760 to 372 per step, kernel time from 1.96 to 0.18 s per 100 steps, and construction from 2.18 to 1.65 ms. 24 workers are now a little faster than 12, and 16 a little faster than both, though the three are within the run-to-run spread of this machine.
+
+Construction at 24 workers is still 0.5 ms slower than at 12, and I have not found out why.
+
+All 28 specs pass, also with capacities 1 and 4.
+
 ## Reproducing the benchmarks
 
 ```sh
@@ -797,13 +987,11 @@ Run on mains power with a charged battery. Section 16 describes a run at about 2
 
 The 30 timesteps per second target at 100,000 bodies and theta = 0.5 is met with a wide margin (sections 22 and 24). Traversal is about 70% of the step, so most of what is left is there.
 
-1. Find out whether 12 workers end up on 12 separate cores. Pin threads and compare. Since section 24, 24 workers are faster than 12.
+1. Find out why construction is still 0.5 ms slower at 24 workers than at 12 (section 27), and why pinning 12 workers to 12 cores is slower than leaving them alone. Trace the scheduler to confirm or reject the wake-up explanation.
 2. Collect hardware counters for the section 15 binary and the current one, with controlled CPU affinity, to confirm that the gains are cache misses and see what remains.
-3. Run the bounding box, counting and scatter passes of construction on the workers. They are about 1 ms of the 2 ms construction takes.
-4. Make the tree walks cheaper. Sibling leaves repeat most of each other's walk; a walk that descends the tree once and hands each node's accepted list down to its children would share that work.
-5. Calculate the force factor in 32-bit floats, which doubles the number of lanes. It would put a floor of about 1e-7 under the relative force error, so the theta = 0 spec would need a tolerance.
-6. Find out why descending three levels per body was seven times slower in the default build than with `--mcpu native` (section 21).
-7. Stop allocating the result array every step.
+3. Make the tree walks cheaper. Sibling leaves repeat most of each other's walk; a walk that descends the tree once and hands each node's accepted list down to its children would share that work. In a profile at 12 workers the walk is 42% of the samples and the sums 38%.
+4. `InteractionList#reserve` shows up with 8% of the samples in that profile, which is more than growing a list should cost. Find out what the compiler placed there.
+5. Find out why descending three levels per body was seven times slower in the default build than with `--mcpu native` (section 21).
 
 ### Deferred compiler investigation
 

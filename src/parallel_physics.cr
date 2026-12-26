@@ -2,6 +2,7 @@ module Gravitas
   module Physics
     class Parallel
       getter workers : Int32
+      getter chunks_per_worker : Int32
 
       @context : Fiber::ExecutionContext::Parallel
 

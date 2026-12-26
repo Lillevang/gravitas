@@ -29,8 +29,13 @@
 
   <script>
     const canvas = document.getElementById("universe");
-    const ctx = canvas.getContext("2d");
     const metrics = document.getElementById("metrics");
+    const gl = canvas.getContext("webgl2", { antialias: false, alpha: false });
+
+    if (!gl) {
+      metrics.innerText = "This page needs WebGL 2, which this browser does not provide.";
+      throw new Error("WebGL 2 is not available");
+    }
 
     // Bodies heavier than this are drawn as discs, the rest as points.
     const HEAVY = 100;
@@ -39,42 +44,184 @@
     let running = true;
     let trails = true;
 
-    // One brightness value per pixel, turned into colours through the
-    // palette. Drawing 100,000 bodies as canvas paths took most of a frame;
-    // this takes a few milliseconds.
+    // The picture is built on the graphics card in three steps, each into a
+    // texture the size of the canvas that holds one brightness per pixel:
     //
-    // `density` is what the bodies add up to in this frame alone, and
-    // `brightness` is what is shown: the density, or the fading trail of
-    // earlier frames where that is brighter.
-    let density = new Uint8Array(0);
-    let brightness = new Uint8Array(0);
-    let image = null;
-    let pixels = null;
+    //   1. `density`: every body adds a little light to its pixel, so
+    //      crowded regions come out brighter.
+    //   2. `trail`: the previous trail, faded, or the density where that is
+    //      brighter. Two textures take turns being the old and the new one.
+    //   3. The trail is turned into colours on the screen.
+    //
+    // Doing this in JavaScript took a loop over every pixel per frame,
+    // which at full screen cost more than the timestep.
 
-    const palette = new Uint32Array(256);
+    function shader(type, source) {
+      const result = gl.createShader(type);
 
-    for (let level = 0; level < 256; level++) {
-      // From the background colour, through pale blue, to white.
-      const t = level / 255;
-      const glow = Math.min(1, t * 1.6);
-      const white = Math.max(0, t * 1.6 - 1) / 0.6;
+      gl.shaderSource(result, "#version 300 es\nprecision highp float;\n" + source);
+      gl.compileShader(result);
 
-      const r = 5 + (196 - 5) * glow + (255 - 196) * white;
-      const g = 8 + (216 - 8) * glow + (255 - 216) * white;
-      const b = 16 + (255 - 16) * glow;
+      if (!gl.getShaderParameter(result, gl.COMPILE_STATUS)) {
+        throw new Error(gl.getShaderInfoLog(result));
+      }
 
-      // ImageData is red, green, blue, alpha in memory order.
-      palette[level] = (255 << 24) | (b << 16) | (g << 8) | r;
+      return result;
     }
+
+    function program(vertex, fragment) {
+      const result = gl.createProgram();
+
+      gl.attachShader(result, shader(gl.VERTEX_SHADER, vertex));
+      gl.attachShader(result, shader(gl.FRAGMENT_SHADER, fragment));
+      gl.linkProgram(result);
+
+      if (!gl.getProgramParameter(result, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(result));
+      }
+
+      return result;
+    }
+
+    // One triangle that covers the whole target, from the vertex number
+    // alone.
+    const COVER = `
+      void main() {
+        vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+        gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
+      }
+    `;
+
+    const SAMPLE = `
+      uniform sampler2D source;
+      out vec4 colour;
+
+      float level() {
+        return texelFetch(source, ivec2(gl_FragCoord.xy), 0).r;
+      }
+    `;
+
+    const points = program(`
+      layout(location = 0) in vec2 position;
+      uniform vec2 scale;
+      uniform float size;
+
+      void main() {
+        gl_Position = vec4(position.x * scale.x, -position.y * scale.y, 0.0, 1.0);
+        gl_PointSize = size;
+      }
+    `, `
+      uniform float light;
+      out vec4 colour;
+
+      void main() {
+        colour = vec4(light);
+      }
+    `);
+
+    // Besides scaling, a little is subtracted, or the rounding to 256
+    // levels would leave the faintest trails on the screen for ever.
+    const fade = program(COVER, SAMPLE + `
+      uniform float keep;
+
+      void main() {
+        colour = vec4(max(level() * keep - 2.0 / 255.0, 0.0));
+      }
+    `);
+
+    const copy = program(COVER, SAMPLE + `
+      void main() {
+        colour = vec4(level());
+      }
+    `);
+
+    // From the background colour, through pale blue, to white.
+    const present = program(COVER, SAMPLE + `
+      void main() {
+        float t = level();
+        float glow = min(1.0, t * 1.6);
+        float white = max(0.0, t * 1.6 - 1.0) / 0.6;
+
+        colour = vec4(
+          (5.0 + (196.0 - 5.0) * glow + (255.0 - 196.0) * white) / 255.0,
+          (8.0 + (216.0 - 8.0) * glow + (255.0 - 216.0) * white) / 255.0,
+          (16.0 + (255.0 - 16.0) * glow) / 255.0,
+          1.0
+        );
+      }
+    `);
+
+    const discs = program(`
+      layout(location = 0) in vec3 body;
+      uniform vec2 scale;
+
+      void main() {
+        gl_Position = vec4(body.x * scale.x, -body.y * scale.y, 0.0, 1.0);
+        gl_PointSize = body.z;
+      }
+    `, `
+      out vec4 colour;
+
+      void main() {
+        if (length(gl_PointCoord - 0.5) > 0.5) discard;
+
+        colour = vec4(1.0, 0.824, 0.502, 1.0);
+      }
+    `);
+
+    function vertices(components) {
+      const array = gl.createVertexArray();
+      const buffer = gl.createBuffer();
+
+      gl.bindVertexArray(array);
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, components, gl.FLOAT, false, 0, 0);
+
+      return { array, buffer };
+    }
+
+    const pointVertices = vertices(2);
+    const discVertices = vertices(3);
+    const noVertices = gl.createVertexArray();
+
+    function target() {
+      const texture = gl.createTexture();
+      const framebuffer = gl.createFramebuffer();
+
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R8, canvas.width, canvas.height);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      return { texture, framebuffer };
+    }
+
+    function release(old) {
+      if (!old) return;
+
+      gl.deleteTexture(old.texture);
+      gl.deleteFramebuffer(old.framebuffer);
+    }
+
+    let density = null;
+    let trail = null;
+    let oldTrail = null;
 
     function resize() {
       canvas.width = window.innerWidth;
       canvas.height = window.innerHeight;
 
-      density = new Uint8Array(canvas.width * canvas.height);
-      brightness = new Uint8Array(canvas.width * canvas.height);
-      image = ctx.createImageData(canvas.width, canvas.height);
-      pixels = new Uint32Array(image.data.buffer);
+      [density, trail, oldTrail].forEach(release);
+
+      density = target();
+      trail = target();
+      oldTrail = target();
+
+      gl.viewport(0, 0, canvas.width, canvas.height);
     }
 
     window.addEventListener("resize", resize);
@@ -96,93 +243,126 @@
       return [values, response.headers.get("X-Step")];
     }
 
-    function draw(positions, masses) {
-      const width = canvas.width;
-      const height = canvas.height;
-      const count = masses.length;
+    function cover(shaders, source, into) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, into);
+      gl.useProgram(shaders);
+      gl.bindTexture(gl.TEXTURE_2D, source.texture);
+      gl.bindVertexArray(noVertices);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
 
-      density.fill(0);
+    function draw(positions, heavy) {
+      const count = positions.length / 2;
+      const scaleX = 2 * zoom / canvas.width;
+      const scaleY = 2 * zoom / canvas.height;
 
-      // Few bodies get larger and brighter points, or they are hard to see.
-      const size = count > 20000 ? 1 : 2;
-      const light = count > 20000 ? 56 : 255;
+      // 1. Density. Few bodies get larger and brighter points, or they are
+      // hard to see.
+      gl.bindFramebuffer(gl.FRAMEBUFFER, density.framebuffer);
+      gl.clear(gl.COLOR_BUFFER_BIT);
 
-      const centreX = width / 2;
-      const centreY = height / 2;
+      gl.enable(gl.BLEND);
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFunc(gl.ONE, gl.ONE);
 
-      for (let i = 0; i < count; i++) {
-        const px = Math.floor(centreX + positions[2 * i] * zoom);
-        const py = Math.floor(centreY + positions[2 * i + 1] * zoom);
+      gl.useProgram(points);
+      gl.uniform2f(gl.getUniformLocation(points, "scale"), scaleX, scaleY);
+      gl.uniform1f(gl.getUniformLocation(points, "size"), count > 20000 ? 1 : 2);
+      gl.uniform1f(gl.getUniformLocation(points, "light"), count > 20000 ? 56 / 255 : 1);
 
-        if (px < 0 || py < 0 || px > width - size || py > height - size) continue;
+      gl.bindVertexArray(pointVertices.array);
+      gl.bindBuffer(gl.ARRAY_BUFFER, pointVertices.buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STREAM_DRAW);
+      gl.drawArrays(gl.POINTS, 0, count);
 
-        for (let dy = 0; dy < size; dy++) {
-          for (let dx = 0; dx < size; dx++) {
-            const pixel = (py + dy) * width + px + dx;
+      // 2. Trail: the old one faded, then the density where it is brighter.
+      [trail, oldTrail] = [oldTrail, trail];
 
-            density[pixel] = Math.min(255, density[pixel] + light);
-          }
-        }
-      }
+      gl.disable(gl.BLEND);
+      gl.useProgram(fade);
+      gl.uniform1f(gl.getUniformLocation(fade, "keep"), trails ? 0.85 : 0);
+      cover(fade, oldTrail, trail.framebuffer);
 
-      const fade = trails ? 218 : 0;
+      gl.enable(gl.BLEND);
+      gl.blendEquation(gl.MAX);
+      cover(copy, density, trail.framebuffer);
 
-      for (let i = 0; i < brightness.length; i++) {
-        const trail = (brightness[i] * fade) >> 8;
-        const level = density[i] > trail ? density[i] : trail;
+      // 3. Colours on the screen, and the heavy bodies on top.
+      gl.disable(gl.BLEND);
+      cover(present, trail, null);
 
-        brightness[i] = level;
-        pixels[i] = palette[level];
-      }
+      if (heavy.length > 0) {
+        const bodies = new Float32Array(heavy.length * 3);
 
-      ctx.putImageData(image, 0, 0);
+        heavy.forEach(({ index, size }, i) => {
+          bodies[3 * i] = positions[2 * index];
+          bodies[3 * i + 1] = positions[2 * index + 1];
+          bodies[3 * i + 2] = size;
+        });
 
-      ctx.fillStyle = "#ffd280";
+        gl.useProgram(discs);
+        gl.uniform2f(gl.getUniformLocation(discs, "scale"), scaleX, scaleY);
 
-      for (let i = 0; i < count; i++) {
-        if (masses[i] <= HEAVY) continue;
-
-        ctx.beginPath();
-        ctx.arc(
-          centreX + positions[2 * i] * zoom,
-          centreY + positions[2 * i + 1] * zoom,
-          Math.min(6, Math.sqrt(masses[i])), 0, Math.PI * 2
-        );
-        ctx.fill();
+        gl.bindVertexArray(discVertices.array);
+        gl.bindBuffer(gl.ARRAY_BUFFER, discVertices.buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, bodies, gl.STREAM_DRAW);
+        gl.drawArrays(gl.POINTS, 0, heavy.length);
       }
     }
 
     async function run() {
       const [masses] = await floats("/masses");
 
-      let rate = 0;
+      // Which bodies are heavy, and the diameter of their discs.
+      const heavy = [];
+
+      masses.forEach((mass, index) => {
+        if (mass > HEAVY) heavy.push({ index, size: 2 * Math.min(6, Math.sqrt(mass)) });
+      });
+
+      // The simulation runs on its own in the server while positions are
+      // being fetched, so it takes several timesteps per frame drawn.
+      let frameRate = 0;
+      let stepRate = 0;
       let last = performance.now();
+      let lastStep = null;
 
       async function frame() {
         if (running) {
           const start = performance.now();
-          const [positions, step] = await floats("/step");
+          const [positions, header] = await floats("/positions");
           const fetched = performance.now();
+          const step = Number(header);
 
-          draw(positions, masses);
+          draw(positions, heavy);
 
           const now = performance.now();
+          const seconds = (now - last) / 1000;
 
-          rate = 0.9 * rate + 0.1 * (1000 / (now - last));
+          frameRate = 0.9 * frameRate + 0.1 / seconds;
+
+          if (lastStep !== null) {
+            stepRate = 0.9 * stepRate + 0.1 * (step - lastStep) / seconds;
+          }
+
           last = now;
+          lastStep = step;
 
           metrics.innerText = [
             `GRAVITAS`,
             `Bodies: ${masses.length}`,
             `Step: ${step}`,
-            `Step and transfer: ${(fetched - start).toFixed(1)} ms`,
+            `Steps/s: ${stepRate.toFixed(0)}`,
+            `Frames/s: ${frameRate.toFixed(0)}`,
+            `Fetch: ${(fetched - start).toFixed(1)} ms`,
             `Draw: ${(now - fetched).toFixed(1)} ms`,
-            `Frames/s: ${rate.toFixed(0)}`,
             `Zoom: ${zoom.toFixed(2)}`,
             `Space: pause | T: trails | Scroll: zoom`
           ].join("\n");
         } else {
+          // The server stops the simulation when nothing asks for positions.
           last = performance.now();
+          lastStep = null;
         }
 
         requestAnimationFrame(frame);

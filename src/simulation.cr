@@ -3,6 +3,12 @@ require "./flat_barnes_hut"
 
 module Gravitas
   class Simulation
+    # Updating velocities and positions is divided between the workers in
+    # at most this many parts, and only with at least this many bodies. More
+    # and smaller parts cost more to hand out than they save.
+    UPDATE_SLICES  =     8
+    UPDATE_MINIMUM = 16384
+
     getter bodies : Array(Body)
     getter steps : Int64 = 0
 
@@ -58,7 +64,7 @@ module Gravitas
         raise ArgumentError.new("Unknown algorithm: #{algorithm}")
       end
 
-      @accelerations = calculate_accelerations
+      @accelerations = calculate_accelerations(nil)
 
       @barnes_hut.try &.reset_profile
       @flat_barnes_hut.try &.reset_profile
@@ -72,7 +78,7 @@ module Gravitas
 
         drifted = Time.instant
 
-        @accelerations = calculate_accelerations
+        @accelerations = calculate_accelerations(@accelerations)
 
         calculated = Time.instant
 
@@ -85,16 +91,18 @@ module Gravitas
         @kick_time += finished - calculated
       else
         kick_and_drift
-        @accelerations = calculate_accelerations
+        @accelerations = calculate_accelerations(@accelerations)
         kick
       end
 
       @steps += 1
     end
 
-    private def calculate_accelerations
+    # `previous` is the array of the timestep before, which is no longer
+    # needed once the bodies have moved and can be written over.
+    private def calculate_accelerations(previous : Array(Physics::Acceleration)?)
       if flat = @flat_barnes_hut
-        flat.accelerations(@bodies)
+        flat.accelerations(@bodies, previous)
       elsif barnes_hut = @barnes_hut
         barnes_hut.accelerations(@bodies)
       elsif parallel = @parallel
@@ -105,27 +113,52 @@ module Gravitas
     end
 
     private def kick_and_drift
-      @bodies.each_with_index do |body, i|
-        ax, ay = @accelerations[i]
+      bodies = @bodies.to_unsafe
+      accelerations = @accelerations.to_unsafe
 
-        body.vx += ax * @half_dt
-        body.vy += ay * @half_dt
+      each_range do |first, last|
+        (first...last).each do |i|
+          body = bodies[i]
+          ax, ay = accelerations[i]
 
-        body.x += body.vx * @dt
-        body.y += body.vy * @dt
+          body.vx += ax * @half_dt
+          body.vy += ay * @half_dt
 
-        @bodies[i] = body
+          body.x += body.vx * @dt
+          body.y += body.vy * @dt
+
+          bodies[i] = body
+        end
       end
     end
 
     private def kick
-      @bodies.each_with_index do |body, i|
-        ax, ay = @accelerations[i]
+      bodies = @bodies.to_unsafe
+      accelerations = @accelerations.to_unsafe
 
-        body.vx += ax * @half_dt
-        body.vy += ay * @half_dt
+      each_range do |first, last|
+        (first...last).each do |i|
+          body = bodies[i]
+          ax, ay = accelerations[i]
 
-        @bodies[i] = body
+          body.vx += ax * @half_dt
+          body.vy += ay * @half_dt
+
+          bodies[i] = body
+        end
+      end
+    end
+
+    # Calls the block with consecutive ranges that together cover every
+    # body, on the workers when there are any and enough bodies to make it
+    # worth it. The block then runs on several threads at once.
+    private def each_range(&block : Int32, Int32 ->) : Nil
+      parallel = @parallel || @flat_barnes_hut.try(&.small)
+
+      if parallel && @bodies.size >= UPDATE_MINIMUM
+        parallel.run(@bodies.size, Math.min(parallel.workers, UPDATE_SLICES), &block)
+      else
+        block.call(0, @bodies.size)
       end
     end
 
